@@ -1,0 +1,3440 @@
+package app.gripbridge
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.*
+import android.bluetooth.*
+import android.content.*
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.RingtoneManager
+import android.net.Uri
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.*
+import android.util.Log
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.Observer
+import app.gripbridge.ble.*
+import app.gripbridge.gallery.ble.GalleryBleRelease
+import app.gripbridge.core.*
+import app.gripbridge.insta360.X4Preset
+import app.gripbridge.gallery.CameraSessionOwnership
+import app.gripbridge.mic.DjiMicUsb
+import app.gripbridge.mic.DjiMicUsbProtocol
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
+import app.gripbridge.gallery.GalleryController
+import app.gripbridge.gallery.GalleryConnectFlow
+import app.gripbridge.gallery.GalleryQueueNotificationCommand
+import app.gripbridge.gallery.GalleryPreflight
+import app.gripbridge.zoom.DumlZoomController
+import app.gripbridge.remote.AndroidMediaOutput
+import app.gripbridge.remote.RoutineAlarm
+import app.gripbridge.remote.SPOTIFY_PACKAGE
+import app.gripbridge.sony.SONY_CAMERA_PREFIX
+import app.gripbridge.sony.SonyCameraIdentity
+import app.gripbridge.sony.SonyCapture
+import app.gripbridge.sony.SonyRemoteConnection
+import app.gripbridge.sony.withSonyPhotoMapping
+import app.gripbridge.remote.CasioWatchInput
+import app.gripbridge.remote.CasioHandsFreeService
+import app.gripbridge.remote.CasioPhoneShortcuts
+import app.gripbridge.remote.GadgetbridgeGesture
+import app.gripbridge.remote.GadgetbridgeInput
+import app.gripbridge.remote.DesktopHidOutput
+import app.gripbridge.remote.NamedRemoteProfiles
+import app.gripbridge.sessions.RideSessionService
+import app.gripbridge.remote.PortableRemoteProfile
+import app.gripbridge.remote.ObsAction
+import app.gripbridge.remote.ObsAddress
+import app.gripbridge.remote.ObsOutput
+import app.gripbridge.remote.ObsSettings
+import app.gripbridge.remote.PhoneControlOutput
+import app.gripbridge.remote.TaskerOutput
+import app.gripbridge.remote.WakeOnLanTarget
+import java.util.concurrent.atomic.AtomicBoolean
+import org.avmedia.gshockapi.io.IO.WatchButton
+
+@SuppressLint("MissingPermission")
+class BridgeService : Service() {
+    inner class LocalBinder : Binder() { val service get() = this@BridgeService }
+    private val binder = LocalBinder()
+    private val handler = Handler(Looper.getMainLooper())
+    private val decoder = SonyCommandDecoder()
+    private val galleryInput = SonyGalleryInputFence()
+    private var galleryController: GalleryController? = null
+    private var zoomController: DumlZoomController? = null
+    val zoomState get() = zoomController?.state ?: DumlZoomController.State()
+    fun startZoomTest() = safely {
+        val zoom=zoomController ?: DumlZoomController(this).also { zoomController=it }
+        zoom.start()
+    }
+    fun closeZoomTest() = safely { zoomController?.finish() }
+    fun stepZoom(delta: Int) = safely { zoomController?.step(delta) }
+    fun resetZoom() = safely { zoomController?.resetZoom() }
+    val galleryState get() = galleryController?.state ?: GalleryConnectFlow.State()
+    val galleryMediaState get() = galleryController?.mediaState
+    fun loadGalleryMedia() = galleryController?.loadMedia() ?: false
+    internal val renewingGalleryMedia get() = galleryController?.renewingMedia == true
+    internal val resumingGalleryQueue get() = galleryController?.resumingQueueAfterRenewal == true
+    internal val galleryQueueTotalPercent get() = galleryController?.queueTotalPercent
+    internal fun stopGalleryScanForDownloads() = galleryController?.stopScanningForDownloads() == true
+    fun cancelGalleryMedia() { galleryController?.cancelMedia() }
+    fun armGalleryMediaCapture() = galleryController?.armMediaCapture() ?: false
+    fun galleryMediaPreview(item:app.gripbridge.gallery.media.GalleryMediaCatalog.Located) = galleryController?.mediaPreview(item)
+    internal fun galleryClip(item:app.gripbridge.gallery.media.GalleryMediaCatalog.Located) = galleryController?.recordedClip(item)
+    internal fun setGalleryFavourite(item:app.gripbridge.gallery.media.GalleryMediaCatalog.Located,on:Boolean) =
+        galleryController?.setFavourite(item,on) ?: false
+    internal fun checkGalleryFavourites()=galleryController?.checkFavourites() ?: false
+    internal fun cancelGalleryFavourites() { galleryController?.cancelFavourites() }
+    internal fun canDeleteGalleryFile(item:app.gripbridge.gallery.media.GalleryMediaCatalog.Located) =
+        galleryController?.canDelete(item)==true
+    internal fun deleteGalleryFile(item:app.gripbridge.gallery.media.GalleryMediaCatalog.Located) =
+        galleryController?.deleteFile(item)==true
+    fun importGalleryOriginal(item:app.gripbridge.gallery.media.GalleryMediaCatalog.Located,folder:android.net.Uri?=null,companion:Boolean=false) = galleryController?.importOriginal(item,folder,companion) ?: false
+    internal fun exportGalleryVideo(item:app.gripbridge.gallery.media.GalleryMediaCatalog.Located,edit:app.gripbridge.gallery.media.GalleryVideoEdit) =
+        galleryController?.importOriginal(item,edit=edit) ?: false
+    internal fun enqueueGalleryOriginals(items:List<app.gripbridge.gallery.media.GalleryMediaCatalog.Located>) = galleryController?.enqueue(items)
+    internal fun galleryQueueItems() = gallery().queueItems()
+    internal fun startGalleryQueue(restartId:String?=null) = galleryController?.startQueue(restartId) ?: false
+    internal fun pauseGalleryQueue() { galleryController?.pauseQueue() }
+    internal fun cancelGalleryQueue(ids:Set<String>) { gallery().cancelQueue(ids) }
+    private fun gallery() = galleryController ?: GalleryController(this).also { galleryController = it }
+    fun openCameraGallery() = gallery().connect()
+    fun closeCameraGallery() { galleryController?.cancel() }
+    fun retryCameraGallery() { galleryController?.retry() }
+    fun reconnectGalleryFromBeginning() { galleryController?.reconnectFromBeginning() }
+    private val history = ArrayDeque<String>()
+    private var fileLog: java.io.BufferedWriter? = null
+    private var logBytes = 0L
+    var active = false; private set
+    internal val galleryOnly get() = false
+    internal val galleryServiceActive get() = active || galleryOnly
+    var sonyState = "Stopped"; private set
+    var sonyConnected = false; private set
+    var sonyBonded = false; private set
+    var lastButton = "No incoming button"; private set
+    val radio: String get() = try {
+        when {
+            !hasPermissions() -> "Nearby devices permission needed"
+            adapter?.isEnabled != true -> "Bluetooth off"
+            else -> "Bluetooth on; peripheral=${adapter?.isMultipleAdvertisementSupported == true}"
+        }
+    } catch (_: SecurityException) {
+        "Nearby devices permission needed"
+    }
+    private var useSonyName = false
+    private lateinit var sony: SonyPeripheral
+    lateinit var dji: DjiCameraClient; private set
+    internal var secondaryCamera: DjiCameraClient? = null
+        private set
+    internal val availableSecondaryCameras get() = dji.savedCameras.filter {
+        it.address != dji.savedCamera?.address && it.address != dji.controlCamera?.address
+    }
+    private lateinit var coordinator: BridgeCoordinator
+    private val sonyPairingCompletion = SonyPairingCompletion()
+    private val mediaOutput by lazy { AndroidMediaOutput(this) }
+    internal val insta360 by lazy {
+        app.gripbridge.insta360.Insta360Camera(getSystemService(android.net.ConnectivityManager::class.java))
+    }
+
+    internal val sonyWifi by lazy {
+        SonyRemoteConnection(getSystemService(android.net.ConnectivityManager::class.java), ::markGamepadCutover)
+    }
+
+    internal fun gamepadCameraChoices(action: PadAction): Map<String, String> = buildMap {
+        dji.savedCameras.forEach { put(it.address, it.name) }
+        val sonyKey = sonyWifi.cameraKey
+        val sonyAction = action.explicitCameraCapture()
+        if (sonyAction != null || action.shootingMode() != null) insta360.key?.let { put(it, "Insta360 X4") }
+        if (sonyKey != null && sonyAction != null && sonyWifi.supports(sonyAction)) {
+            put(sonyKey, sonyWifi.cameraName)
+        }
+    }
+
+    private fun PadAction.explicitCameraCapture() = when (this) {
+        PadAction.TAKE_PHOTO -> SonyCapture.PHOTO
+        PadAction.START_RECORDING -> SonyCapture.START
+        PadAction.STOP_RECORDING -> SonyCapture.STOP
+        else -> null
+    }
+    private fun PadAction.shootingMode() = when (this) {
+        PadAction.PHOTO_MODE -> ShootingMode.PHOTO
+        PadAction.VIDEO_MODE -> ShootingMode.VIDEO
+        else -> null
+    }
+
+    private fun MappingAction.shootingMode() = when (this) {
+        MappingAction.PHOTO_MODE -> ShootingMode.PHOTO
+        MappingAction.VIDEO_MODE -> ShootingMode.VIDEO
+        else -> null
+    }
+
+    private val combined = CombinedDispatch()
+    internal var gamepadRevision = 0; private set
+    internal var gamepadCutoverAt = SystemClock.uptimeMillis(); private set
+
+    private fun markGamepadCutover() {
+        gamepadCutoverAt = SystemClock.uptimeMillis()
+        gamepadRevision++
+        gamepadFeedback = ""
+        phoneButtonFeedback = ""
+    }
+    internal var phoneButtonFeedback = ""; private set
+    private var phoneButtonReceipt = 0L
+    internal var gamepadFeedback = ""; private set
+    private var gamepadMacro = false
+    private var gamepadReceipt = 0L
+
+    internal fun gamepadAction(button: PadButton): PadAction {
+        val saved = profilePrefs.getString("gamepad_${button.name}", null)
+        return (PadAction.entries.firstOrNull { it.name == saved } ?: PadAction.UNASSIGNED)
+            .withSonyPhotoMapping(gamepadCameraTarget(button))
+    }
+
+    internal fun gamepadRoutine(button: PadButton) = findRoutine(profilePrefs.getString("gamepad_${button.name}_routine", null))
+
+    internal fun gamepadMediaTarget(button: PadButton): PadMediaTarget {
+        val saved = profilePrefs.getString("gamepad_${button.name}_media_target", null)
+        return PadMediaTarget.entries.firstOrNull { it.name == saved } ?: PadMediaTarget.PHONE
+    }
+
+    internal fun gamepadPhonePlayer(button: PadButton) = profilePrefs.getString(button.phonePlayerKey, null)
+
+    internal fun gamepadCameraTarget(button: PadButton) = profilePrefs.getString(button.cameraTargetKey, null)
+
+    private fun gamepadDjiLink(target: String?) = gamepadCameraLink(target, dji, secondaryCamera) { client ->
+        client.controlCamera?.address?.takeIf { client.session.auth == DjiSession.Auth.AUTHORIZED }
+    }
+
+    private data class ControllerCameraStatus(val name: String, val problem: String? = null) {
+        val label get() = listOfNotNull(name, problem).joinToString(" · ")
+    }
+
+    private fun gamepadCameraStatus(action: PadAction, target: String?, link: DjiCameraClient?): ControllerCameraStatus {
+        if (target.isInsta360Target()) return insta360Status(target, action.explicitCameraCapture() != null || action.shootingMode() != null)
+        if (target?.startsWith(SONY_CAMERA_PREFIX) == true) return sonyWifiStatus(target, action.explicitCameraCapture())
+        return djiCameraStatus(target, link)
+    }
+
+    private fun sonyWifiStatus(target: String, capture: SonyCapture?): ControllerCameraStatus {
+        val name = SonyCameraIdentity.expectedFromSsid(target.removePrefix(SONY_CAMERA_PREFIX)) ?: "Sony Wi-Fi camera"
+        if (sonyWifi.cameraKey != target) return ControllerCameraStatus(name, "Reconnect camera")
+        val supported = capture?.let(sonyWifi::supports) == true
+        return ControllerCameraStatus(sonyWifi.cameraName, if (supported) null else "Control unavailable")
+    }
+
+    private fun insta360Status(target: String?, supported: Boolean) = ControllerCameraStatus("Insta360 X4", when {
+        target == null || target != insta360.key -> "Reconnect camera"
+        !supported -> "Choose a photo, recording, or shooting mode action"
+        else -> null
+    })
+
+    private fun dispatchInsta360(
+        target: String, action: SonyCapture?, mode: ShootingMode?, receivedAt: Long, shutterInput: ShutterInput?,
+        finish: (TargetDelivery) -> Unit,
+    ) {
+        val unavailable = when {
+            receivedAt <= insta360.readyAtNanos -> "Camera connection changed. Press again."
+            takeMacros.executing -> "Wait for the running routine."
+            action == SonyCapture.PHOTO -> shutterInput?.let(::shutterBlock)
+            else -> null
+        }
+        if (unavailable != null) {
+            finish(TargetDelivery.failed(unavailable))
+            return
+        }
+        val deadline = SystemClock.elapsedRealtime() + 12_000
+        if (mode != null) insta360.selectMode(target, mode, deadline, finish)
+        else if (action != null) insta360.capture(target, action == SonyCapture.PHOTO, action == SonyCapture.START, deadline, finish)
+        else finish(TargetDelivery.failed("Choose a supported X4 action."))
+    }
+
+    internal val routineCameraChoices get() = buildMap {
+        dji.savedCameras.forEach { put(it.address, it.name) }
+        insta360.key?.let { put(it, "Insta360 X4") }
+    }
+
+    internal val insta360ControlsAllowed get() = active && cameraOwnership.bridgeActionsAllowed &&
+        insta360.key != null && !takeMacros.executing
+
+    internal fun selectInsta360Mode(mode: ShootingMode) {
+        val target = insta360.key ?: return
+        if (!insta360ControlsAllowed) return
+        insta360.selectMode(target, mode, SystemClock.elapsedRealtime() + 12_000) { remoteFeedback = it.detail }
+    }
+
+    internal fun captureInsta360(photo: Boolean, recording: Boolean) {
+        val target = insta360.key ?: return
+        if (!insta360ControlsAllowed) return
+        insta360.capture(target, photo, recording, SystemClock.elapsedRealtime() + 12_000) { delivery ->
+            remoteFeedback = delivery.detail
+        }
+    }
+
+    private fun String?.isInsta360Target() =
+        this?.startsWith(app.gripbridge.insta360.Insta360Camera.PREFIX) == true
+
+    private fun routineDjiLink(target: String?) =
+        if (target == null || dji.savedCameras.any { it.address == target }) gamepadDjiLink(target) else null
+
+    internal fun routineCameraLabel(target: String?) =
+        when {
+            target == null -> "Active camera"
+            target.isInsta360Target() -> if (target == insta360.key) "Insta360 X4" else "Insta360 X4 · Reconnect camera"
+            else -> djiCameraStatus(target, gamepadDjiLink(target)).label
+        }
+
+    private fun djiCameraStatus(target: String?, link: DjiCameraClient?): ControllerCameraStatus {
+        if (target == null) return ControllerCameraStatus(activeCameraDestination())
+        val saved = dji.savedCameras.firstOrNull { it.address == target }
+            ?: return ControllerCameraStatus("Saved camera", "Reassignment needed")
+        return if (link == null) ControllerCameraStatus(saved.name, "Reconnect camera")
+        else ControllerCameraStatus(activeCameraDestination(link))
+    }
+
+    private fun gamepadPlaybackDestination(button: PadButton, action: PadAction, playback: PadMediaTarget?): String = when (playback) {
+        PadMediaTarget.PHONE -> when (val pin = gamepadPhonePlayer(button).takeIf { action.canPinPhonePlayer }) {
+            null -> phonePlaybackDestination(action.media)
+            else -> namedPhonePlaybackDestination(pin)
+        }
+        PadMediaTarget.COMPUTER -> desktopPlaybackDestination()
+        else -> "No active playback target"
+    }
+
+    private fun desktopPlaybackDestination(): String {
+        val name = desktopName ?: return "Computer media · $desktopTargetLabel"
+        return if (desktopConnected) name else "$name · Reconnect computer"
+    }
+
+    internal fun spotifyPlaybackDestination() = namedPhonePlaybackDestination(SPOTIFY_PACKAGE)
+
+    private fun namedPhonePlaybackDestination(player: String): String {
+        if (player == PHONE_PLAYER_REASSIGN) return "Phone media · Reassign player"
+        val name = if (player == SPOTIFY_PACKAGE) "Spotify" else mediaTargetLabel(player)
+        return when {
+            !mediaAccessGranted -> "$name · Allow Android media access"
+            player !in mediaTargets() -> "$name · Start this player"
+            else -> name
+        }
+    }
+
+    private fun phonePlaybackDestination(action: MediaMappingAction?, player: String? = mediaTarget): String =
+        when (action) {
+            MediaMappingAction.UNASSIGNED -> ""
+            MediaMappingAction.RESUME_LAST -> "Last phone player"
+            MediaMappingAction.LIKE_TRACK -> spotifyPlaybackDestination()
+            else -> player?.let(::namedPhonePlaybackDestination)
+                ?: if (action == MediaMappingAction.PLAY || action == MediaMappingAction.PLAY_PAUSE)
+                    "Android media player" else "Phone media · Choose a player"
+        }
+
+    internal fun gripMediaAssignmentDestination(action: MediaMappingAction): String =
+        gripPlaybackDestination(remoteProfile, null, action)
+
+    private fun gripPlaybackDestination(profile: RemoteProfile, mode: RockerMode?, action: MediaMappingAction?): String {
+        if (action == MediaMappingAction.UNASSIGNED) return ""
+        return when (profile) {
+            RemoteProfile.ANDROID_MEDIA -> phonePlaybackDestination(action, if (mode == null) mediaTarget else rockerPlayer(mode))
+            RemoteProfile.DESKTOP_MEDIA -> desktopPlaybackDestination()
+            else -> profile.label()
+        }
+    }
+
+    internal fun controllerAssignmentSummary(button: PadButton, includeRoutineDestinations: Boolean = false): String? {
+        val action = gamepadAction(button)
+        if (action == PadAction.UNASSIGNED) return null
+        val target = gamepadCameraTarget(button)
+        val destination = when {
+            action.usesActiveCamera -> gamepadCameraStatus(action, target, gamepadDjiLink(target)).label
+            action.media != null -> gamepadPlaybackDestination(button, action, gamepadMediaTarget(button).resolve(remoteProfile))
+            action == PadAction.RUN_ROUTINE -> gamepadRoutine(button)?.let { routine ->
+                if (includeRoutineDestinations) "${routineName(routine)}\n${routineDestinations(routine)}" else routineName(routine)
+            } ?: "Choose a routine"
+            includeRoutineDestinations && action == PadAction.START_TAKE -> routineDestinations(TakeMacro.START.routine)
+            includeRoutineDestinations && action == PadAction.STOP_TAKE -> routineDestinations(TakeMacro.STOP.routine)
+            else -> action.target
+        }
+        return "${button.label} · ${action.label}\n$destination"
+    }
+
+    internal fun setGamepadAction(
+        button: PadButton, action: PadAction, routine: RoutineRef? = null,
+        mediaTarget: PadMediaTarget? = null, cameraAddress: String? = null, phonePlayer: String? = null,
+    ): Boolean {
+        val selectedRoutine = when (action) {
+            PadAction.RUN_ROUTINE -> routine
+            PadAction.START_TAKE -> TakeMacro.START.routine
+            PadAction.STOP_TAKE -> TakeMacro.STOP.routine
+            else -> null
+        }
+        if (!button.onScreen && !canAssignRoutine("gamepad_${button.name}_routine", selectedRoutine)) return false
+        if (action == PadAction.RUN_ROUTINE && routine !in routines) {
+            remoteFeedback = "Choose an available routine."
+            return false
+        }
+        if (phonePlayer != null && (!action.canPinPhonePlayer ||
+                mediaTarget !in setOf(null, PadMediaTarget.PHONE) || phonePlayer !in mediaTargets())) {
+            remoteFeedback = "Start the selected media app and choose it again."
+            return false
+        }
+        if (cameraAddress != null && (!action.usesActiveCamera || cameraAddress !in gamepadCameraChoices(action))) {
+            remoteFeedback = "That camera control is unavailable. Choose another camera or reconnect it."
+            return false
+        }
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putString("gamepad_${button.name}", action.name)
+            .putString("gamepad_${button.name}_routine", routine?.id)
+            .putString("gamepad_${button.name}_media_target", mediaTarget?.name)
+            .putString(button.cameraTargetKey, cameraAddress)
+            .putString(button.phonePlayerKey, phonePlayer).apply()
+        releaseDesktopIfUnused()
+        return true
+    }
+
+    internal fun observeGamepad(detail: String) {
+        if (inputIdentificationActive) {
+            identifyInput(detail)
+            return
+        }
+        gamepadReceipt++
+        gamepadFeedback = detail
+    }
+
+    internal fun onGamepadModeChanged() {
+        markGamepadCutover()
+        stopGamepadInput()
+    }
+
+    internal fun stopGamepadInput() {
+        gamepadReceipt++
+        if (gamepadMacro) takeMacros.cancel("Gamepad disconnected or lost focus. Press again when ready.")
+        dji.discardUnsentGamepadActions()
+        secondaryCamera?.discardUnsentGamepadActions()
+        sonyWifi.cancelCapture(gamepadOnly = true)
+    }
+
+    internal fun pressPhoneButton(button: PadButton) {
+        if (button.onScreen) dispatchButton("Phone", button, false, SystemClock.uptimeMillis())
+    }
+
+    internal fun acceptGamepad(device: String, button: PadButton, dryRun: Boolean, eventUptimeMs: Long) {
+        if (!button.onScreen) dispatchButton(device, button, dryRun, eventUptimeMs)
+    }
+
+    private fun dispatchButton(device: String, button: PadButton, dryRun: Boolean, eventUptimeMs: Long) {
+        val onScreen = button.onScreen
+        val shutterInput = ShutterInput.GAMEPAD.takeUnless { onScreen }
+        if (inputIdentificationActive) {
+            identifyInput("$device · ${button.label} · Press", IdentifiedControl.Controller(button))
+            return
+        }
+        val action = gamepadAction(button)
+        val routine = if (action == PadAction.RUN_ROUTINE) gamepadRoutine(button) else null
+        val playback = gamepadMediaTarget(button).resolve(remoteProfile)
+        val cameraTarget = if (action.usesActiveCamera) gamepadCameraTarget(button) else null
+        val sonyTarget = cameraTarget?.takeIf { it.startsWith(SONY_CAMERA_PREFIX) }
+        val instaTarget = cameraTarget?.takeIf { it.isInsta360Target() }
+        val sonyAction = if (sonyTarget != null) action.explicitCameraCapture() else null
+        val cameraLink = gamepadDjiLink(cameraTarget)
+        val cameraStatus = if (action.usesActiveCamera) gamepadCameraStatus(action, cameraTarget, cameraLink) else null
+        val destination = when {
+            cameraStatus != null -> cameraStatus.label
+            action.media != null -> gamepadPlaybackDestination(button, action, playback)
+            else -> action.target
+        }
+        val match = listOf(device, button.label, routine?.let(::routineName) ?: action.label, destination)
+            .filter { it.isNotBlank() }.joinToString(" · ")
+        val receipt = if (onScreen) ++phoneButtonReceipt else ++gamepadReceipt
+        fun show(result: String) {
+            if (onScreen) {
+                if (receipt == phoneButtonReceipt) phoneButtonFeedback = "$match · $result"
+            } else if (receipt == gamepadReceipt) gamepadFeedback = "$match · $result"
+        }
+        if (action == PadAction.UNASSIGNED) { show("No action"); return }
+        if (dryRun) { show("Dry run"); return }
+        if (cameraStatus?.problem != null) { show("Unavailable"); return }
+        if (!active || !remoteActionsArmed || !cameraOwnership.bridgeActionsAllowed) {
+            show("Unavailable. Check bridge and camera session.")
+            return
+        }
+        val uptime = SystemClock.uptimeMillis()
+        val detectedAt = gamepadEventElapsedNanos(eventUptimeMs, uptime, SystemClock.elapsedRealtime())
+        if (detectedAt == null || eventUptimeMs <= gamepadCutoverAt) {
+            show("Press again after the input or output change.")
+            return
+        }
+        val cameraReadyAt = if (sonyTarget != null) sonyWifi.controlsReadyAtNanos else cameraLink?.controlLinkOpenedAtNanos
+        if (action.usesActiveCamera && cameraReadyAt != null && detectedAt <= cameraReadyAt) {
+            show("Camera connection changed. Press again.")
+            return
+        }
+        val revision = gamepadRevision
+        fun delivered(delivery: TargetDelivery) {
+            if (revision != gamepadRevision) return
+            val state = when (delivery.state) {
+                TargetDelivery.State.ACKNOWLEDGED -> "Acknowledged"
+                TargetDelivery.State.SENT -> "Sent"
+                TargetDelivery.State.FAILED -> "Failed"
+                else -> "Unconfirmed"
+            }
+            confirmMappingDelivery(delivery)
+            show("$state · ${delivery.detail}")
+        }
+        show("Waiting")
+        if (instaTarget != null) {
+            dispatchInsta360(instaTarget, action.explicitCameraCapture(), action.shootingMode(),
+                detectedAt, shutterInput, ::delivered)
+            return
+        }
+        if (sonyTarget != null && sonyAction != null) {
+            val blocked = shutterInput?.takeIf { sonyAction == SonyCapture.PHOTO }?.let(::shutterBlock)
+            if (blocked != null) show(blocked) else sonyWifi.capture(sonyTarget, sonyAction, gamepad = !onScreen, ::delivered)
+            return
+        }
+        val media = action.media
+        if (media != null) {
+            val delivery = when (playback) {
+                PadMediaTarget.PHONE -> {
+                    val pin = gamepadPhonePlayer(button).takeIf { action.canPinPhonePlayer }
+                    if (pin == PHONE_PLAYER_REASSIGN) TargetDelivery.failed("Reassign this button's phone media app.")
+                    else mediaOutput.dispatch(pin ?: mediaTarget, media)
+                }
+                PadMediaTarget.COMPUTER -> if (media.availableOnDesktop) desktop.dispatch(media)
+                    else TargetDelivery.failed("This action is only available on the phone.")
+                else -> TargetDelivery.failed("Switch to a media target or assign a specific output.")
+            }
+            if (playback == PadMediaTarget.PHONE || playback == PadMediaTarget.COMPUTER) {
+                val output = if (playback == PadMediaTarget.PHONE) "phone" else "desktop"
+                logMediaTiming(if (onScreen) "Phone button" else "Gamepad", output, media, delivery, eventUptimeMs,
+                    SystemClock.uptimeMillis() - eventUptimeMs, "uptime")
+            }
+            delivered(delivery)
+            return
+        }
+        when (action) {
+            PadAction.SHUTTER, PadAction.TAKE_PHOTO -> {
+                val block = shutterInput?.let(::shutterBlock)
+                if (block != null) show(block)
+                else checkNotNull(cameraLink).let { client ->
+                    client.remoteAction(gamepad = !onScreen) {
+                        if (action == PadAction.TAKE_PHOTO) client.session.capturePhoto(::delivered)
+                        else client.session.shutterByMode(::delivered)
+                    }
+                }
+            }
+            PadAction.START_RECORDING, PadAction.STOP_RECORDING -> checkNotNull(cameraLink).let { client ->
+                client.remoteAction(gamepad = !onScreen) { client.session.record(action == PadAction.START_RECORDING, ::delivered) }
+            }
+            PadAction.PHOTO_MODE, PadAction.VIDEO_MODE -> checkNotNull(cameraLink).let { client ->
+                client.remoteAction(gamepad = !onScreen) {
+                    if (action == PadAction.PHOTO_MODE) client.session.selectPhotoMode(::delivered)
+                    else client.session.selectVideoMode(::delivered)
+                }
+            }
+            PadAction.RIDE_HIGHLIGHT ->
+                RideSessionService.dispatch(SessionAction.ADD_HIGHLIGHT, detectedAt, ::delivered)
+            PadAction.START_TAKE, PadAction.STOP_TAKE -> {
+                val take = if (action == PadAction.START_TAKE) TakeMacro.START else TakeMacro.STOP
+                show(runTakeMacro(take.routine, receivedAtNanos = detectedAt, gamepad = !onScreen, confirmMapping = true, shutterInput = shutterInput) ?: "Routine started. See step results below.")
+            }
+            PadAction.RUN_ROUTINE -> show(if (routine == null) "Choose a routine for this button."
+                else runTakeMacro(routine, receivedAtNanos = detectedAt, gamepad = !onScreen, confirmMapping = true, shutterInput = shutterInput) ?: "Routine started. See step results below.")
+            PadAction.NEXT_TARGET -> {
+                val target = remoteProfile.casioFindTarget()
+                selectRemoteProfile(target)
+                if (remoteProfile == target) playMappingSound()
+                show(if (remoteProfile == target) "Confirmed · ${target.label()}" else remoteFeedback)
+            }
+            PadAction.NEXT_PROFILE -> {
+                val target = namedProfiles.next
+                if (target == null) show("Create another named profile first.")
+                else {
+                    selectNamedRemoteProfile(target)
+                    if (activeRemoteProfile == target) playMappingSound()
+                    show(if (activeRemoteProfile == target) "Confirmed · ${target.name}" else remoteFeedback)
+                }
+            }
+            else -> Unit // Playback actions were dispatched above.
+        }
+    }
+    private var routineWakeLock: PowerManager.WakeLock? = null
+    private data class ArmedRoutineWake(val tag: String, val timeoutMs: Long)
+    private var armedRoutineWake: ArmedRoutineWake? = null
+    private val routineAlarm: RoutineAlarm by lazy {
+        RoutineAlarm(this) {
+            if (active && takeMacros.armed) {
+                handler.removeCallbacks(tick)
+                tick.run()
+            }
+        }
+    }
+    private val takeMacros = TakeMacroRunner(SystemClock::elapsedRealtime, ::publishRoutineStatus)
+
+    private fun publishRoutineStatus(status: String) {
+        remoteFeedback = ""
+        if (!takeMacros.armed) {
+            routineAlarm.cancel()
+            if (takeMacros.executing) activateArmedRoutineWake()
+            else {
+                armedRoutineWake = null
+                releaseRoutineWakeLock()
+            }
+        }
+        log(status.replace("\n", " | "))
+    }
+
+    private fun activateArmedRoutineWake() {
+        val wake = armedRoutineWake ?: return
+        armedRoutineWake = null
+        holdRoutineWakeLock(wake.tag, wake.timeoutMs)
+    }
+
+    private fun holdRoutineWakeLock(tag: String, timeoutMs: Long) {
+        val power = getSystemService(PowerManager::class.java)
+        routineWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag).apply {
+            setReferenceCounted(false)
+            acquire(timeoutMs)
+        }
+    }
+
+    private fun releaseRoutineWakeLock() {
+        routineWakeLock?.let { if (it.isHeld) it.release() }
+        routineWakeLock = null
+    }
+    private val routineRideObserver = Observer<RideSessionService.Status> { status ->
+        takeMacros.rideSessionChanged(status.rideId)
+    }
+    internal val takeMacroFeedback get() = takeMacros.summary
+    internal val routineArmed get() = takeMacros.armed
+    internal val canWakeScheduledRoutine get() = routineAlarm.canWake
+
+    internal fun cancelArmedRoutine() {
+        if (routineArmed) takeMacros.cancel("User canceled from Remote.")
+    }
+    private data class MicTarget(val device: UsbDevice, val identity: DjiMicUsbProtocol.Identity)
+    private val micUsb by lazy { getSystemService(UsbManager::class.java)?.let(::DjiMicUsb) }
+    private val micWorker = Executors.newSingleThreadExecutor()
+    @Volatile private var routineMic: MicTarget? = null
+    private val microphoneDetach = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != UsbManager.ACTION_USB_DEVICE_DETACHED) return
+            val device = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                ?: return
+            if (routineMic?.device != device) return
+            routineMic = null
+            takeMacros.microphoneConnectionChanged()
+        }
+    }
+
+    internal fun selectRoutineMic(device: UsbDevice, identity: DjiMicUsbProtocol.Identity) {
+        if (identity.serial.isBlank() || micUsb?.available(device) != true) return
+        val target = MicTarget(device, identity)
+        if (target != routineMic) {
+            routineMic = target
+            takeMacros.microphoneConnectionChanged()
+            rearmRemoteInput()
+        }
+    }
+
+    internal fun routineMicIdentity() = routineMic?.takeIf { micUsb?.available(it.device) == true }?.identity
+
+    private fun micNeedsReassignment(settings: TakeMacroSettings, target: MicTarget?) =
+        settings.micNeedsAssignment ||
+            (target != null && settings.micReceiverSerial?.let { it != target.identity.serial } == true)
+
+    private fun microphoneStep(settings: TakeMacroSettings, target: MicTarget?): TakeMacroRunner.Step? {
+        val enabled = settings.micPreset.clippingEnabled ?: return null
+        var task: Future<*>? = null
+        return TakeMacroRunner.Step("USB microphone", settings.mic,
+            cancel = { task?.cancel(true) }, kind = RoutineStepKind.MIC) { deadline, finish ->
+            val usb = micUsb
+            if (micNeedsReassignment(settings, target)) {
+                finish(TargetDelivery.failed("Reassign the USB microphone in this routine."))
+            } else if (target == null || target !== routineMic || usb?.available(target.device) != true) {
+                finish(TargetDelivery.failed("Read your USB receiver in Devices before running this step."))
+            } else {
+                task = micWorker.submit {
+                    val change = DjiMicUsb.Change(target.identity, enabled) { routineMic === target }
+                    val result = runCatching { usb.read(target.device, change, deadline) }.fold(
+                        onSuccess = {
+                            when {
+                                it.confirmed -> TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, it.message)
+                                it.unconfirmed -> TargetDelivery(TargetDelivery.State.UNKNOWN, it.message)
+                                else -> TargetDelivery.failed(it.message)
+                            }
+                        },
+                        onFailure = { TargetDelivery(TargetDelivery.State.UNKNOWN, "USB request interrupted. Read receiver status.") },
+                    )
+                    handler.post {
+                        val current = routineMic === target && runCatching { usb.available(target.device) }
+                            .getOrDefault(false)
+                        finish(if (current) result else TargetDelivery(TargetDelivery.State.UNKNOWN,
+                            "USB microphone connection changed. Read the receiver to verify the setting."))
+                    }
+                }
+            }
+        }
+    }
+
+    private val obsSettings by lazy { ObsSettings(this) }
+    private val taskerOutput by lazy { TaskerOutput(this) }
+    private val wakeWorker = Executors.newSingleThreadExecutor()
+    private val obsOutput by lazy { newObsOutput() }
+    private val obsStatusOutput by lazy { newObsOutput() }
+    private fun newObsOutput() = ObsOutput(
+            now = SystemClock::elapsedRealtime,
+            post = { task -> handler.post(task) },
+            schedule = { delay, task ->
+                val runnable = Runnable(task)
+                handler.postDelayed(runnable, delay)
+                val cancel = { handler.removeCallbacks(runnable) }
+                cancel
+            },
+        )
+    internal val obsAddress get() = obsSettings.address
+    internal val obsPermissionRequired get() = Build.VERSION.SDK_INT >= 37 &&
+        applicationInfo.targetSdkVersion >= 37 &&
+        checkSelfPermission(android.Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+    internal var obsFeedback = ""; private set
+
+    internal fun configureObs(address: ObsAddress, password: String): Boolean {
+        if (!prepareRemoteChange()) return false
+        val saved = runCatching { obsSettings.save(address, password) }.getOrDefault(false)
+        if (!saved) return false
+        obsOutput.cancel()
+        obsStatusOutput.cancel()
+        obsFeedback = ""
+        return true
+    }
+
+    internal fun forgetObs(): Boolean {
+        if (!prepareRemoteChange() || !obsSettings.forget()) return false
+        obsOutput.cancel()
+        obsStatusOutput.cancel()
+        obsFeedback = ""
+        return true
+    }
+
+    internal fun testObs(action: ObsAction) {
+        if (action != ObsAction.Status && !prepareRemoteChange()) {
+            obsFeedback = remoteFeedback
+            return
+        }
+        obsFeedback = "Waiting for OBS…"
+        val output = if (action == ObsAction.Status) obsStatusOutput else obsOutput
+        sendObs(action, SystemClock.elapsedRealtime() + 8000, output) { obsFeedback = it.detail }
+    }
+
+    private fun sendObs(action: ObsAction, deadlineMs: Long, output: ObsOutput = obsOutput,
+        complete: (TargetDelivery) -> Unit) {
+        if (obsPermissionRequired) {
+            complete(TargetDelivery.failed("Allow Local network access in Remote before using OBS."))
+            return
+        }
+        val credentials = runCatching { obsSettings.credentials() }.getOrNull()
+        if (credentials == null) {
+            complete(TargetDelivery.failed("Configure the OBS connection in Remote."))
+            return
+        }
+        if (!output.execute(credentials, action, deadlineMs, complete))
+            complete(TargetDelivery.failed("An OBS request is already running."))
+    }
+    internal val combinedActions get() = CombinedActions(
+        photo = profilePrefs.getBoolean("combined_photo", false),
+        android = combinedMediaAction("combined_android"),
+        desktop = combinedMediaAction("combined_desktop", forDesktop = true),
+    )
+
+    private fun combinedMediaAction(key: String, forDesktop: Boolean = false) =
+        MediaMappingAction.options(forDesktop).firstOrNull { it.name == profilePrefs.getString(key, null) }
+            ?: MediaMappingAction.UNASSIGNED
+
+    internal val combinedFeedback get() = combined.summary()
+
+    internal fun setCombinedActions(actions: CombinedActions) {
+        if (actions == combinedActions || !prepareRemoteChange()) return
+        profilePrefs.edit().putBoolean("combined_photo", actions.photo)
+            .putString("combined_android", actions.android.name)
+            .putString("combined_desktop", actions.desktop.name).apply()
+        releaseDesktopIfUnused()
+    }
+
+    internal val sonyRideMarkerKey get() = rideMarkerKeys.firstOrNull {
+        it.name == profilePrefs.getString("sony_ride_marker", null)
+    }
+
+    internal fun setSonyRideMarkerKey(key: SonyKey?): Boolean {
+        require(key == null || key in rideMarkerKeys)
+        if (sonyRideMarkerKey == key) return true
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putString("sony_ride_marker", key?.name).apply()
+        releaseDesktopIfUnused()
+        return true
+    }
+
+    internal val routines: List<RoutineRef>
+        get() = TakeMacro.entries.map(TakeMacro::routine) +
+            RoutineRef.customIds(profilePrefs.getString(RoutineRef.LIST_KEY, null)).map { RoutineRef(it) }
+
+    private fun findRoutine(id: String?) = id?.let { saved -> routines.firstOrNull { it.id == saved } }
+
+    private fun routineBindings(): Map<String, String> = buildMap {
+        for (mode in RemoteProfile.entries) for (key in assignableRemoteKeys) {
+            sonyTakeMacro(key, mode)?.let { put(sonyRoutineKey(mode, key), it.id) }
+        }
+        for (mode in RockerMode.entries) for (key in bankRoutineButtons) {
+            bankTakeMacro(mode, key)?.let { put(bankRoutineKey(mode, key), it.id) }
+        }
+        for (button in PadButton.entries.filterNot(PadButton::onScreen)) {
+            val id = when (gamepadAction(button)) {
+                PadAction.RUN_ROUTINE -> gamepadRoutine(button)?.id
+                PadAction.START_TAKE -> TakeMacro.START.name
+                PadAction.STOP_TAKE -> TakeMacro.STOP.name
+                else -> null
+            }
+            if (id != null) put("gamepad_${button.name}_routine", id)
+        }
+        for (gesture in GadgetbridgeGesture.entries) {
+            gadgetbridgeRoutine(gesture)?.let { put(gesture.preferenceKey, it.id) }
+        }
+        casioShortRoutine?.let { put("casio_short_routine", it.id) }
+        casioFindRoutine?.let { put("casio_find_routine", it.id) }
+        val cnctRoutine = when (val command = casioCnctAction.command) {
+            CnctCommand.SavedRoutine -> cnctValue
+            is CnctCommand.Macro -> command.take.name
+            else -> null
+        }
+        if (cnctRoutine != null) put("casio_cnct_value", cnctRoutine)
+    }
+
+    private fun phoneActionKey(settings: TakeMacroSettings): Pair<PhoneControl, String?>? =
+        settings.phoneControl?.let { it to settings.shortcutApp.takeIf { _ -> it == PhoneControl.OPEN_APP } }
+
+    internal val shareRoutinesAcrossRemotes
+        get() = profilePrefs.getBoolean("share_routines_across_remotes", false)
+
+    internal fun setShareRoutinesAcrossRemotes(enabled: Boolean): Boolean {
+        if (enabled == shareRoutinesAcrossRemotes) return true
+        if (!enabled && routineBindings().values.groupingBy { it }.eachCount().values.any { it > 1 }) {
+            remoteFeedback = "Remove duplicate routine assignments before turning off sharing."
+            return false
+        }
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putBoolean("share_routines_across_remotes", enabled).apply()
+        return true
+    }
+
+    internal fun availableSharedActions(slot: String): List<RoutineRef> {
+        if (PadButton.phoneButtons.any { slot == "gamepad_${it.name}_routine" }) return routines
+        val bindings = routineBindings()
+        val used = bindings.filterKeys { it != slot }.values.toSet()
+        val occupied = routines.filter { it.id in used }.mapNotNull { phoneActionKey(takeMacroSettings(it)) }.toSet()
+        return routines.filter { routine ->
+            bindings[slot] == routine.id ||
+                (shareRoutinesAcrossRemotes && routine.id in used) ||
+                (routine.id !in used && phoneActionKey(takeMacroSettings(routine)) !in occupied &&
+                    (casioCnctAction != CasioCnctAction.OPEN_APP ||
+                        phoneActionKey(takeMacroSettings(routine)) != (PhoneControl.OPEN_APP to cnctValue)))
+        }
+    }
+
+    private fun canAssignRoutine(slot: String, routine: RoutineRef?): Boolean {
+        if (routine == null || routine in availableSharedActions(slot)) return true
+        remoteFeedback = "This action is already assigned to another input. Unassign it there first."
+        return false
+    }
+
+    private val gadgetbridgePrefs by lazy { getSharedPreferences("gadgetbridge_input", MODE_PRIVATE) }
+    private val gadgetbridgeInput = GadgetbridgeInput(this, ::acceptGadgetbridgeGesture)
+    internal val gadgetbridgeEnabled get() = gadgetbridgePrefs.getBoolean("enabled", false)
+    internal val gadgetbridgeAction get() = gadgetbridgePrefs.getString("action", null)
+    internal val gadgetbridgeListening get() = gadgetbridgeInput.listening
+    internal var gadgetbridgeFeedback = ""; private set
+    internal var lastGadgetbridgeGesture: GadgetbridgeGesture? = null; private set
+
+    internal fun setGadgetbridgeEnabled(enabled: Boolean) {
+        if (enabled == gadgetbridgeEnabled) return
+        val edit = gadgetbridgePrefs.edit().putBoolean("enabled", enabled)
+        if (enabled && gadgetbridgeAction == null) edit.putString("action", GadgetbridgeInput.newAction())
+        edit.apply()
+        gadgetbridgeFeedback = ""
+        lastGadgetbridgeGesture = null
+        refreshGadgetbridgeInput()
+    }
+
+    internal fun gadgetbridgeRoutine(gesture: GadgetbridgeGesture) =
+        findRoutine(profilePrefs.getString(gesture.preferenceKey, null))
+
+    internal fun setGadgetbridgeRoutine(gesture: GadgetbridgeGesture, routine: RoutineRef?): Boolean {
+        if (routine == gadgetbridgeRoutine(gesture)) return true
+        if (!canAssignRoutine(gesture.preferenceKey, routine)) return false
+        if (routine != null && routine !in routines) {
+            remoteFeedback = "Choose an available routine."
+            return false
+        }
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putString(gesture.preferenceKey, routine?.id).apply()
+        gadgetbridgeFeedback = ""
+        return true
+    }
+
+    private fun refreshGadgetbridgeInput() {
+        val action = if (active && gadgetbridgeEnabled) gadgetbridgeAction else null
+        if (action == null) gadgetbridgeInput.stop() else gadgetbridgeInput.listen(action)
+    }
+
+    private fun acceptGadgetbridgeGesture(gesture: GadgetbridgeGesture, receivedAtNanos: Long) {
+        if (!active || !gadgetbridgeEnabled || !hasPermissions() || controlInputsPaused) return
+        val routine = gadgetbridgeRoutine(gesture)
+        lastGadgetbridgeGesture = gesture
+        val input = "Gadgetbridge · ${gesture.label}"
+        if (inputIdentificationActive) {
+            identifyInput(input, IdentifiedControl.Gadgetbridge(gesture))
+            return
+        }
+        val name = routine?.let(::routineName) ?: "No routine assigned"
+        if (learningRemote) {
+            showLearnedInput(input, name, "")
+            return
+        }
+        gadgetbridgeFeedback = if (routine == null) {
+            "$input · $name"
+        } else {
+            val result = runTakeMacro(routine, receivedAtNanos = receivedAtNanos, confirmMapping = true,
+                shutterInput = ShutterInput.GADGETBRIDGE)
+            "$input · $name · ${result ?: "Triggered"}"
+        }
+    }
+
+    internal fun sonyTakeMacro(key: SonyKey, profile: RemoteProfile = remoteProfile): RoutineRef? =
+        findRoutine(profilePrefs.getString(sonyRoutineKey(profile, key), null))
+
+    internal fun setSonyTakeMacro(key: SonyKey, macro: RoutineRef?) {
+        if (key !in assignableRemoteKeys || macro == sonyTakeMacro(key) ||
+            (macro != null && macro !in routines) ||
+            !canAssignRoutine(sonyRoutineKey(remoteProfile, key), macro) || !prepareRemoteChange()) return
+        profilePrefs.edit().putString(sonyRoutineKey(remoteProfile, key), macro?.id).apply()
+        releaseDesktopIfUnused()
+    }
+
+    internal fun bankTakeMacro(mode: RockerMode, key: SonyKey): RoutineRef? =
+        findRoutine(profilePrefs.getString(bankRoutineKey(mode, key), null))
+
+    internal fun setBankTakeMacro(mode: RockerMode, key: SonyKey, routine: RoutineRef?) {
+        if (remoteProfile != RemoteProfile.COMBINED || !wholeGripRouting || key !in bankRoutineButtons ||
+            routine == bankTakeMacro(mode, key) || (routine != null && routine !in routines) ||
+            !canAssignRoutine(bankRoutineKey(mode, key), routine) || !prepareRemoteChange()) return
+        profilePrefs.edit().putString(bankRoutineKey(mode, key), routine?.id).apply()
+    }
+
+    private fun routineDesktopAction(take: RoutineRef): MediaMappingAction {
+        val action = profilePrefs.getString("take_${take.id}_desktop_action", null)
+        return MediaMappingAction.options(forDesktop = true).firstOrNull { it.name == action }
+            ?: MediaMappingAction.UNASSIGNED
+    }
+
+    internal fun takeMacroSettings(take: RoutineRef): TakeMacroSettings {
+        val prefix = "take_${take.id}"
+        fun policy(step: String, timeout: Int) = MacroStepPolicy(
+            profilePrefs.getInt("${prefix}_${step}_timeout", timeout).coerceIn(1, 30),
+            profilePrefs.getBoolean("${prefix}_${step}_continue", false),
+        )
+        val action = profilePrefs.getString("${prefix}_phone_action", null)
+        return TakeMacroSettings(policy("camera", 7),
+            MediaMappingAction.entries.firstOrNull { it.name == action } ?: MediaMappingAction.UNASSIGNED,
+            policy("phone", 2),
+            profilePrefs.getBoolean("${prefix}_obs_recording", false),
+            policy("obs", 8),
+            profilePrefs.getString("${prefix}_name", null),
+            RoutineCondition.entries.firstOrNull { it.name == profilePrefs.getString("${prefix}_condition", null) } ?: RoutineCondition.ALWAYS,
+            RoutineOrder.restore(profilePrefs.getString("${prefix}_steps", null), profilePrefs.getString("${prefix}_order", null)),
+            profilePrefs.getBoolean("${prefix}_camera_enabled", !take.isCustom),
+            profilePrefs.getBoolean("${prefix}_ride_highlight", false),
+            policy("ride", 3),
+            if (take.isCustom) profilePrefs.getBoolean("${prefix}_recording", true) else take.recording,
+            RoutineMicPreset.entries.firstOrNull { it.name == profilePrefs.getString("${prefix}_mic_preset", null) }
+                ?: RoutineMicPreset.NONE,
+            policy("mic", 8),
+            profilePrefs.getBoolean("${prefix}_tasker_enabled", false),
+            profilePrefs.getString("${prefix}_tasker_task", null)?.let(::taskerTaskName),
+            policy("tasker", 3),
+            profilePrefs.getBoolean("${prefix}_wake_enabled", false),
+            profilePrefs.getString("${prefix}_wake_target", null)?.let(WakeOnLanTarget::decode),
+            profilePrefs.getBoolean("${prefix}_wake_wait_obs", false),
+            policy("wake", 20),
+            profilePrefs.getString("${prefix}_camera_target", null),
+            routineDesktopAction(take),
+            policy("desktop", 2),
+            profilePrefs.getString("${prefix}_phone_player", null),
+            cameraPhoto = take.isCustom && profilePrefs.getBoolean("${prefix}_camera_photo", false),
+            obsNeedsAssignment = profilePrefs.getBoolean("${prefix}_obs_needs_assignment", false),
+            micNeedsAssignment = profilePrefs.getBoolean("${prefix}_mic_needs_assignment", false),
+            micReceiverSerial = profilePrefs.getString("${prefix}_mic_receiver_serial", null),
+            phoneControl = PhoneControl.entries.firstOrNull { it.name == profilePrefs.getString("${prefix}_phone_control", null) },
+            shortcutApp = profilePrefs.getString("${prefix}_shortcut_app", null),
+            phoneControlPolicy = policy("phone_control", 3),
+            x4Preset = profilePrefs.getString("${prefix}_x4_preset", null)
+                .takeIf { take.isCustom }?.let(X4Preset::decode),
+            shootingMode = ShootingMode.entries.firstOrNull {
+                take.isCustom && it.name == profilePrefs.getString("${prefix}_camera_mode", null)
+            },
+        )
+    }
+
+    internal fun routinePhonePlayerLabel(pin: String?): String = when (pin) {
+        null -> "Use profile player"
+        PHONE_PLAYER_REASSIGN -> "Reassign player"
+        else -> if (pin in mediaTargets()) mediaTargetLabel(pin) else "${mediaTargetLabel(pin)} · Start this player"
+    }
+
+    internal fun routineName(take: RoutineRef) = takeMacroSettings(take).name ?: take.label
+
+    internal fun routineStepReassignment(settings: TakeMacroSettings, step: RoutineStepKind): String? =
+        when (step) {
+            RoutineStepKind.DESKTOP -> "Reassign computer".takeIf { desktopNeedsAssignment }
+            RoutineStepKind.OBS -> "Reassign connection".takeIf { settings.obsNeedsAssignment }
+            RoutineStepKind.MIC -> "Reassign receiver".takeIf { micNeedsReassignment(settings, routineMic) }
+            RoutineStepKind.TASKER -> "Reassign task".takeIf { settings.taskerTask == null }
+            RoutineStepKind.WAKE -> when {
+                settings.wakeTarget == null -> "Reassign wake target"
+                settings.waitForObs && settings.obsNeedsAssignment -> "Reassign OBS connection"
+                else -> null
+            }
+            else -> null
+        }
+
+    internal fun routineDestinations(take: RoutineRef): String {
+        val settings = takeMacroSettings(take)
+        return settings.order.filter(settings::includes).joinToString("\n") { step ->
+            when (step) {
+                RoutineStepKind.CAMERA -> settings.cameraTarget?.let(::routineCameraLabel) ?: activeCameraDestination()
+                RoutineStepKind.PHONE -> phonePlaybackDestination(settings.phoneAction, routinePhoneTarget(settings))
+                RoutineStepKind.DESKTOP -> desktopPlaybackDestination()
+                RoutineStepKind.PHONE_CONTROL -> phoneControlLabel(settings)
+                RoutineStepKind.OBS -> routineStepReassignment(settings, step)?.let { "OBS · $it" } ?: when {
+                    obsAddress == null -> "OBS · Configure connection"
+                    obsPermissionRequired -> "OBS · Allow Local network access"
+                    else -> "OBS"
+                }
+                RoutineStepKind.RIDE -> if (RideSessionService.state.value?.rideId != null)
+                    "Active ride" else "Ride highlight · Start a ride"
+                RoutineStepKind.MIC -> routineStepReassignment(settings, step)?.let { "USB microphone · $it" }
+                    ?: routineMicIdentity()?.name ?: "USB microphone · Read receiver status"
+                RoutineStepKind.TASKER -> listOfNotNull("Tasker", settings.taskerTask ?: routineStepReassignment(settings, step))
+                    .joinToString(" · ")
+                RoutineStepKind.WAKE -> routineStepReassignment(settings, step)?.let { "Wake computer · $it" }
+                    ?: "Wake computer"
+            }
+        }.ifBlank { "No steps assigned" }
+    }
+
+    internal fun phoneControlLabel(settings: TakeMacroSettings): String =
+        if (settings.phoneControl == PhoneControl.OPEN_APP)
+            settings.shortcutApp?.let { "Open ${shortcutAppLabel(it)}" } ?: "Open app · Reassign"
+        else settings.phoneControl?.label.orEmpty()
+
+    internal fun saveTakeMacroSettings(take: RoutineRef, settings: TakeMacroSettings): Boolean {
+        val action = phoneActionKey(settings)
+        val bindings = routineBindings()
+        if (action != null && action != phoneActionKey(takeMacroSettings(take)) && take.id in bindings.values &&
+            routines.any { it.id != take.id && it.id in bindings.values && action == phoneActionKey(takeMacroSettings(it)) }) {
+            remoteFeedback = "This phone action is already assigned to another input."
+            return false
+        }
+        if (!settings.hasActions) {
+            remoteFeedback = "Add at least one action."
+            return false
+        }
+        val customIds = RoutineRef.customIds(profilePrefs.getString(RoutineRef.LIST_KEY, null))
+        val isNew = take.isCustom && take.id !in customIds
+        if (isNew && customIds.size == RoutineRef.MAX_CUSTOM) {
+            remoteFeedback = "Delete a saved routine before adding another."
+            return false
+        }
+        if (routines.any { it.id != take.id && routineName(it).equals(settings.name, ignoreCase = true) }) {
+            remoteFeedback = "A routine already uses this name."
+            return false
+        }
+        if (!prepareRemoteChange()) return false
+        val prefix = "take_${take.id}"
+        val edit = profilePrefs.edit().putInt("${prefix}_camera_timeout", settings.camera.timeoutSeconds)
+            .putBoolean("${prefix}_camera_continue", settings.camera.continueOnFailure)
+            .putString("${prefix}_phone_action", settings.phoneAction.name)
+            .putString("${prefix}_phone_control", settings.phoneControl?.name)
+            .putString("${prefix}_shortcut_app", settings.shortcutApp.takeIf { settings.phoneControl == PhoneControl.OPEN_APP })
+            .putInt("${prefix}_phone_control_timeout", settings.phoneControlPolicy.timeoutSeconds)
+            .putBoolean("${prefix}_phone_control_continue", settings.phoneControlPolicy.continueOnFailure)
+            .putString("${prefix}_phone_player", settings.phonePlayer.takeIf { settings.usesSelectedPhonePlayer })
+            .putString("${prefix}_desktop_action", settings.desktopAction.name)
+            .putInt("${prefix}_desktop_timeout", settings.desktop.timeoutSeconds)
+            .putBoolean("${prefix}_desktop_continue", settings.desktop.continueOnFailure)
+            .putInt("${prefix}_phone_timeout", settings.phone.timeoutSeconds)
+            .putBoolean("${prefix}_phone_continue", settings.phone.continueOnFailure)
+            .putBoolean("${prefix}_obs_recording", settings.obsRecording)
+            .putBoolean("${prefix}_obs_needs_assignment", settings.usesObs && settings.obsNeedsAssignment)
+            .putInt("${prefix}_obs_timeout", settings.obs.timeoutSeconds)
+            .putBoolean("${prefix}_obs_continue", settings.obs.continueOnFailure)
+            .putString("${prefix}_name", settings.name)
+            .putString("${prefix}_condition", settings.condition.name)
+            .putString("${prefix}_steps", settings.order.joinToString(",") { it.name })
+            .putBoolean("${prefix}_camera_enabled", settings.cameraEnabled)
+            .putString("${prefix}_camera_target", settings.cameraTarget)
+            .putBoolean("${prefix}_ride_highlight", settings.rideHighlight)
+            .putInt("${prefix}_ride_timeout", settings.ride.timeoutSeconds)
+            .putBoolean("${prefix}_ride_continue", settings.ride.continueOnFailure)
+            .putString("${prefix}_mic_preset", settings.micPreset.name)
+            .putBoolean("${prefix}_mic_needs_assignment", settings.micPreset != RoutineMicPreset.NONE && settings.micNeedsAssignment)
+            .putString("${prefix}_mic_receiver_serial", settings.micReceiverSerial.takeIf { settings.micPreset != RoutineMicPreset.NONE })
+            .putInt("${prefix}_mic_timeout", settings.mic.timeoutSeconds)
+            .putBoolean("${prefix}_mic_continue", settings.mic.continueOnFailure)
+            .putBoolean("${prefix}_tasker_enabled", settings.taskerEnabled)
+            .putString("${prefix}_tasker_task", settings.taskerTask)
+            .putInt("${prefix}_tasker_timeout", settings.tasker.timeoutSeconds)
+            .putBoolean("${prefix}_tasker_continue", settings.tasker.continueOnFailure)
+            .putBoolean("${prefix}_wake_enabled", settings.wakeEnabled)
+            .putString("${prefix}_wake_target", settings.wakeTarget?.encode())
+            .putBoolean("${prefix}_wake_wait_obs", settings.waitForObs)
+            .putInt("${prefix}_wake_timeout", settings.wake.timeoutSeconds)
+            .putBoolean("${prefix}_wake_continue", settings.wake.continueOnFailure)
+        if (take.isCustom) edit.putBoolean("${prefix}_recording", settings.recording)
+            .putBoolean("${prefix}_camera_photo", settings.cameraEnabled && settings.cameraPhoto && settings.shootingMode == null)
+            .putString("${prefix}_camera_mode", settings.shootingMode?.name?.takeIf { settings.cameraEnabled && settings.x4Preset == null })
+            .putString("${prefix}_x4_preset", settings.x4Preset?.encode()?.takeIf { settings.cameraEnabled })
+        if (isNew) edit.putString(RoutineRef.LIST_KEY, (customIds + take.id).joinToString(","))
+        edit.apply()
+        releaseDesktopIfUnused()
+        return true
+    }
+
+    internal fun deleteRoutine(routine: RoutineRef): Boolean {
+        if (!routine.isCustom || routine !in routines || !prepareRemoteChange()) return false
+        val remaining = RoutineRef.customIds(profilePrefs.getString(RoutineRef.LIST_KEY, null)).filterNot { it == routine.id }
+        val edit = profilePrefs.edit().putString(RoutineRef.LIST_KEY, remaining.joinToString(","))
+        for (key in profilePrefs.all.keys) {
+            if (key.startsWith("take_${routine.id}_")) edit.remove(key)
+        }
+        for (profile in RemoteProfile.entries) for (key in assignableRemoteKeys) {
+            if (sonyTakeMacro(key, profile) == routine) edit.remove(sonyRoutineKey(profile, key))
+        }
+        for (mode in RockerMode.entries) for (key in bankRoutineButtons) {
+            if (bankTakeMacro(mode, key) == routine) edit.remove(bankRoutineKey(mode, key))
+        }
+        for (button in PadButton.entries) {
+            if (gamepadRoutine(button) == routine) edit.remove("gamepad_${button.name}").remove("gamepad_${button.name}_routine")
+        }
+        for (gesture in GadgetbridgeGesture.entries) {
+            if (gadgetbridgeRoutine(gesture) == routine) edit.remove(gesture.preferenceKey)
+        }
+        if (casioCnctAction.command == CnctCommand.SavedRoutine && cnctValue == routine.id) {
+            edit.remove("casio_cnct_action").remove("casio_cnct_value")
+        }
+        if (casioFindRoutine == routine) edit.remove("casio_find_routine")
+            .putString("casio_find_action", CasioFindAction.UNASSIGNED.name)
+        if (casioShortRoutine == routine) {
+            edit.putString("casio_short_action", CasioShortAction.UNASSIGNED.name)
+                .putBoolean("casio_short_capture", false).remove("casio_short_routine")
+        }
+        edit.apply()
+        releaseDesktopIfUnused()
+        return true
+    }
+
+    internal val wholeGripRouting get() = profilePrefs.getBoolean("whole_grip_routing", false)
+    internal val activeGripBank get() = coordinator.activeGripBank
+
+    internal fun setWholeGripRouting(enabled: Boolean): Boolean {
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putBoolean("whole_grip_routing", enabled).apply()
+        releaseDesktopIfUnused()
+        return true
+    }
+
+    internal fun bankMediaAction(mode: RockerMode, key: SonyKey, target: RemoteProfile): MediaMappingAction {
+        val stored = profilePrefs.getString("grip_bank_${mode.name}_media_${key.name}", null)
+        return MediaMappingAction.options(target == RemoteProfile.DESKTOP_MEDIA)
+            .firstOrNull { it.name == stored && it != MediaMappingAction.RESUME_LAST }
+            ?: coordinator.mediaMapping(key, target).takeUnless { it == MediaMappingAction.RESUME_LAST }
+            ?: BridgeCoordinator.defaultMediaMapping(key)
+    }
+
+    internal fun bankCameraAction(mode: RockerMode, key: SonyKey): MappingAction =
+        MappingAction.entries.firstOrNull { it.name == profilePrefs.getString("grip_bank_${mode.name}_camera_${key.name}", null) }
+            ?: coordinator.mapping(key)
+
+    internal fun bankCameraTarget(mode: RockerMode) = profilePrefs.getString(mode.cameraTargetKey, null)
+
+    internal fun bankCameraChoices(): Map<String, String> = buildMap {
+        dji.savedCameras.forEach { put(it.address, it.name) }
+        val wifiKey = sonyWifi.cameraKey
+        if (wifiKey != null && SonyCapture.entries.any(sonyWifi::supports)) put(wifiKey, sonyWifi.cameraName)
+        insta360.key?.let { put(it, "Insta360 X4") }
+    }
+
+    internal fun bankCameraLabel(mode: RockerMode): String {
+        val target = bankCameraTarget(mode)
+        if (target == null) return "Active camera"
+        if (target.isInsta360Target()) return insta360Status(target, true).label
+        if (!target.startsWith(SONY_CAMERA_PREFIX)) return djiCameraStatus(target, gamepadDjiLink(target)).label
+        return sonyWifiStatus(target, SonyCapture.entries.firstOrNull(sonyWifi::supports)).label
+    }
+
+    internal fun setBankCameraTarget(mode: RockerMode, target: String?): Boolean {
+        if (rockerRoute(mode).target != RockerTarget.CAMERA || (target != null && target !in bankCameraChoices())) {
+            remoteFeedback = "That camera is unavailable. Choose another camera or reconnect it."
+            return false
+        }
+        if (bankCameraTarget(mode) == target) return true
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putString(mode.cameraTargetKey, target).apply()
+        return true
+    }
+
+    internal fun setBankAction(mode: RockerMode, key: SonyKey, camera: Boolean, action: String): Boolean {
+        if (!prepareRemoteChange()) return false
+        val kind = if (camera) "camera" else "media"
+        profilePrefs.edit().putString("grip_bank_${mode.name}_${kind}_${key.name}", action).apply()
+        return true
+    }
+
+    internal fun rockerRoute(mode: RockerMode): RockerRoute {
+        val prefix = "combined_rocker_${mode.name}"
+        val target = RockerTarget.entries.firstOrNull { it.name == profilePrefs.getString("${prefix}_target", null) }
+            ?: RockerTarget.UNASSIGNED
+        val options = RockerAction.options(target)
+        fun action(suffix: String): RockerAction {
+            val stored = profilePrefs.getString("${prefix}_$suffix", null)
+            return options.firstOrNull { it.name == stored } ?: RockerAction.UNASSIGNED
+        }
+        return RockerRoute(target, action("upper"), action("lower"))
+    }
+
+    private fun savedRockerPlayer(mode: RockerMode): String? =
+        profilePrefs.getString("combined_rocker_${mode.name}_player", null)
+
+    internal fun rockerPlayer(mode: RockerMode): String? = savedRockerPlayer(mode) ?: mediaTarget
+
+    internal val shareRockerPlayback: Boolean
+        get() {
+            val zoom = rockerRoute(RockerMode.ZOOM).playbackOutput(rockerPlayer(RockerMode.ZOOM))
+            val focus = rockerRoute(RockerMode.FOCUS).playbackOutput(rockerPlayer(RockerMode.FOCUS))
+            return profilePrefs.getBoolean("share_rocker_playback", zoom != null && zoom == focus)
+        }
+
+    internal fun setShareRockerPlayback(share: Boolean): Boolean {
+        if (!share && otherRockerWithOutput(RockerMode.FOCUS, rockerRoute(RockerMode.FOCUS), rockerPlayer(RockerMode.FOCUS)) != null) {
+            remoteFeedback = "Give Zoom and Focus different playback outputs before turning off sharing."
+            return false
+        }
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putBoolean("share_rocker_playback", share).apply()
+        return true
+    }
+
+    internal val shutterAccess: ShutterAccess
+        get() = ShutterAccess.entries.firstOrNull {
+            it.name == profilePrefs.getString("shutter_access", null)
+        } ?: ShutterAccess.SHARED
+
+    internal fun setShutterAccess(access: ShutterAccess): Boolean {
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putString("shutter_access", access.name).apply()
+        return true
+    }
+
+    private fun shutterBlock(input: ShutterInput): String? =
+        if (shutterAccess.allows(input)) null else "Camera shutter reserved for the ${shutterAccess.label.removeSuffix(" only")}."
+
+    internal fun rockerPlaybackOwner(mode: RockerMode, route: RockerRoute, player: String?): RockerMode? =
+        if (shareRockerPlayback) null else otherRockerWithOutput(mode, route, player)
+
+    private fun otherRockerWithOutput(mode: RockerMode, route: RockerRoute, player: String?): RockerMode? {
+        val output = route.playbackOutput(player) ?: return null
+        return RockerMode.entries.firstOrNull { other ->
+            other != mode && rockerRoute(other).playbackOutput(rockerPlayer(other)) == output
+        }
+    }
+
+    internal fun setRockerRoute(mode: RockerMode, route: RockerRoute, player: String? = savedRockerPlayer(mode)): Boolean {
+        if (remoteProfile != RemoteProfile.COMBINED) return false
+        val selectedPlayer = player.takeIf { route.target == RockerTarget.ANDROID }
+        val owner = rockerPlaybackOwner(mode, route, selectedPlayer ?: mediaTarget)
+        if (owner != null) {
+            remoteFeedback = "This playback output is already assigned to the ${owner.name} rocker."
+            return false
+        }
+        if (route == rockerRoute(mode) && selectedPlayer == savedRockerPlayer(mode)) return true
+        if (!prepareRemoteChange()) return false
+        val prefix = "combined_rocker_${mode.name}"
+        profilePrefs.edit().putString("${prefix}_target", route.target.name)
+            .putString("${prefix}_upper", route.upper.name)
+            .putString("${prefix}_lower", route.lower.name)
+            .putString("${prefix}_player", selectedPlayer)
+            .putBoolean("share_rocker_playback", shareRockerPlayback).apply()
+        releaseDesktopIfUnused()
+        return true
+    }
+    private val desktop: DesktopHidOutput by lazy {
+        DesktopHidOutput(this) {
+            cutOverRemoteInput(SystemClock.elapsedRealtimeNanos(), keepCasioRideHighlights = true)
+            takeMacros.desktopConnectionChanged()
+            log(desktopStatus)
+        }
+    }
+    internal val desktopAddress get() = profilePrefs.getString("desktop_target", null)
+    internal val desktopName get() = profilePrefs.getString("desktop_target_name", null)
+    internal val desktopNeedsAssignment get() = desktopAddress == null &&
+        profilePrefs.getBoolean(PortableRemoteProfile.DESKTOP_REASSIGN, false)
+    internal val desktopTargetLabel get() =
+        desktopName ?: if (desktopNeedsAssignment) "Reassign computer" else "Choose a computer"
+    internal val desktopConnected get() = desktop.connected
+    internal val desktopPairing get() = desktop.pairing
+    internal val desktopConnecting get() = desktop.connecting
+    internal val desktopStatus get() = desktop.status
+    private data class DesktopResumeTarget(val address: String, val profileId: String, val target: RemoteProfile)
+    private var desktopResumeTarget: DesktopResumeTarget? = null
+    private val casio by lazy {
+        CasioWatchInput(this, ::acceptCasioGesture, ::log, onAdvertisement = ::prepareCasioPhoneActions)
+    }
+    internal var cnctMainActivityVisible = false
+    private val cnctShortcuts by lazy { CasioPhoneShortcuts(this) }
+    private val phoneControls by lazy { PhoneControlOutput(this) }
+    internal val hasDndAccess get() = phoneControls.hasDndAccess
+    internal fun shortcutAppLabel(packageName: String) = cnctShortcuts.appLabel(packageName)
+    internal fun cnctApps() = cnctShortcuts.apps()
+    internal val cnctValue get() = profilePrefs.getString("casio_cnct_value", null)
+    internal val cnctSummary get(): String {
+        val action = casioCnctAction
+        if (action.command == CnctCommand.SavedRoutine)
+            return findRoutine(cnctValue)?.let(::routineName) ?: "Choose a routine"
+        val shortcut = action.command as? CnctCommand.Shortcut ?: return action.summary
+        return cnctValue?.let { cnctShortcuts.label(shortcut, it) } ?: action.summary
+    }
+    private var casioAcceptAfter = 0L
+    private var casioRideHighlightAcceptAfter = 0L
+    private data class CasioPhoneActions(
+        val receivedAtNanos: Long,
+        val actions: Map<WatchButton, () -> TargetDelivery>,
+    )
+    private var casioPhoneActions: CasioPhoneActions? = null
+    private var casioFeedback = ""
+    private var casioReceipt = 0L
+    internal val casioWatchStatus get() = if (casioWatchAddress != null && !active) "Start the bridge to listen"
+        else listOf(casioFeedback, casio.status).filter { it.isNotEmpty() }.joinToString("\n")
+    internal val casioWatchAddress get() = mappingPrefs.getString("casio_watch", null)
+    internal val casioShortAction get() = CasioShortAction.fromPreference(
+        profilePrefs.getString("casio_short_action", null), profilePrefs.getBoolean("casio_short_capture", true),
+    )
+    internal val casioShortRoutine get() = findRoutine(profilePrefs.getString("casio_short_routine", null))
+    internal val casioShortCameraTarget get() = profilePrefs.getString(CasioShortAction.CAMERA_TARGET_KEY, null)
+    internal val casioShortDestination get() = casioDestination(casioShortAction.command, casioShortCameraTarget, casioShortRoutine)
+    internal val casioCnctCameraTarget get() = profilePrefs.getString(CasioCnctAction.CAMERA_TARGET_KEY, null)
+    internal val casioCnctDestination get() = casioDestination(casioCnctAction.command, casioCnctCameraTarget, findRoutine(cnctValue))
+
+    private fun casioDestination(command: CnctCommand?, cameraTarget: String?, routine: RoutineRef?): String? = when (command) {
+        is CnctCommand.Macro -> routineDestinations(command.take.routine)
+        CnctCommand.SavedRoutine -> routine?.let(::routineDestinations)
+        is CnctCommand.PhoneMedia -> phonePlaybackDestination(command.action)
+        is CnctCommand.DesktopMedia -> desktopPlaybackDestination()
+        CnctCommand.Combined -> combinedDestination(ShutterInput.CASIO)
+        is CnctCommand.Session -> if (RideSessionService.state.value?.rideId != null)
+            "Active ride" else "Ride highlight · Start a ride"
+        CnctCommand.Shazam -> "Shazam on this phone"
+        is CnctCommand.Volume -> "Phone media volume"
+        else -> command?.cameraMapping?.let {
+            gripCameraStatus(cameraTarget, it, modeAware = command == CnctCommand.Shutter).label
+        }
+    }
+
+    internal fun casioCnctCameraChoices(action: CasioCnctAction): Map<String, String> {
+        val command = action.command
+        val mapping = command.cameraMapping ?: return emptyMap()
+        return mappedCameraChoices(mapping, modeAware = command == CnctCommand.Shutter)
+    }
+    internal val casioShortSummary get() = if (casioShortAction == CasioShortAction.ROUTINE)
+        casioShortRoutine?.let(::routineName) ?: "Choose a routine" else casioShortAction.label
+    internal val casioFindAction get() = CasioFindAction.fromPreference(
+        profilePrefs.getString("casio_find_action", null), profilePrefs.getBoolean("casio_find_switch", false),
+    )
+    internal val casioFindDestination get() = when (casioFindAction) {
+        CasioFindAction.NEXT_TARGET -> remoteProfile.casioFindTarget().label()
+        CasioFindAction.NEXT_PROFILE -> namedProfiles.next?.name ?: "No other profile"
+        CasioFindAction.ROUTINE -> casioFindRoutine?.let(::routineName) ?: "Choose a saved action"
+        CasioFindAction.UNASSIGNED -> ""
+    }
+    internal val casioCnctAction get() = CasioCnctAction.fromPreference(profilePrefs.getString("casio_cnct_action", null))
+    private val cnctUsesDesktop get() = when (casioCnctAction.command) {
+        is CnctCommand.DesktopMedia -> true
+        CnctCommand.Combined -> combinedActions.desktop != MediaMappingAction.UNASSIGNED
+        else -> false
+    }
+    internal val remoteUsesDesktop get() = coordinator.gripUsesDesktop(combinedActions.desktop) || cnctUsesDesktop ||
+        routines.any { routineDesktopAction(it) != MediaMappingAction.UNASSIGNED } ||
+        casioShortAction.command is CnctCommand.DesktopMedia || PadButton.entries.any {
+        gamepadAction(it).media?.availableOnDesktop == true && gamepadMediaTarget(it).resolve(remoteProfile) == PadMediaTarget.COMPUTER
+    }
+    private val sonyRoutinesUseAndroid get() = assignableRemoteKeys.any { key ->
+        sonyTakeMacro(key)?.let(::takeMacroSettings)?.phoneAction
+            ?.let { it != MediaMappingAction.UNASSIGNED } == true
+    }
+    private val casioShortUsesAndroid get() = when (casioShortAction.command) {
+        is CnctCommand.PhoneMedia -> true
+        CnctCommand.SavedRoutine -> casioShortRoutine?.let(::takeMacroSettings)?.phoneAction
+            ?.let { it != MediaMappingAction.UNASSIGNED } == true
+        else -> false
+    }
+    private val gadgetbridgeUsesAndroid get() = gadgetbridgeEnabled && GadgetbridgeGesture.entries.any { gesture ->
+        gadgetbridgeRoutine(gesture)?.let(::takeMacroSettings)?.phoneAction
+            ?.let { it != MediaMappingAction.UNASSIGNED } == true
+    }
+    internal val remoteUsesAndroid get() = remoteProfile.usesAndroid || sonyRoutinesUseAndroid ||
+        casioShortUsesAndroid || gadgetbridgeUsesAndroid || PadButton.entries.any {
+        when (val action = gamepadAction(it)) {
+            PadAction.START_TAKE -> takeMacroSettings(TakeMacro.START.routine).phoneAction != MediaMappingAction.UNASSIGNED
+            PadAction.STOP_TAKE -> takeMacroSettings(TakeMacro.STOP.routine).phoneAction != MediaMappingAction.UNASSIGNED
+            PadAction.RUN_ROUTINE -> gamepadRoutine(it)?.let(::takeMacroSettings)?.phoneAction
+                ?.let { phone -> phone != MediaMappingAction.UNASSIGNED } == true
+            else -> action.media != null && gamepadMediaTarget(it).resolve(remoteProfile) == PadMediaTarget.PHONE
+        }
+    } || when (val command = casioCnctAction.command) {
+        is CnctCommand.PhoneMedia -> true
+        is CnctCommand.Macro -> takeMacroSettings(command.take.routine).phoneAction != MediaMappingAction.UNASSIGNED
+        CnctCommand.SavedRoutine -> findRoutine(cnctValue)?.let(::takeMacroSettings)?.phoneAction
+            ?.let { it != MediaMappingAction.UNASSIGNED } == true
+        CnctCommand.Combined -> combinedActions.android != MediaMappingAction.UNASSIGNED
+        else -> false
+    }
+    private var mediaAccessAtLastCheck = false
+    internal val remoteProfile get() = coordinator.profile
+    internal val mediaAccessGranted get() = mediaOutput.hasAccess
+    internal var mediaTarget: String? = null; private set
+    internal var remoteFeedback = ""; private set
+    val cameraOwnership = CameraSessionOwnership()
+    private var restoringGalleryLease: CameraSessionOwnership.Lease? = null
+    private var restoreDeadline = 0L
+    private class GalleryCheck(val lease: CameraSessionOwnership.Lease, val deadline: Long,
+        val resolved: (GalleryPreflight.Outcome)->Unit)
+    private var galleryCheck: GalleryCheck? = null
+    private fun cameraEvidence(client: DjiCameraClient = dji) = client.session.let { session ->
+        CameraSessionOwnership.Evidence(session.auth == DjiSession.Auth.AUTHORIZED, session.hasFreshStatus,
+            session.camera?.power, session.camera?.state, session.busy || session.firmwareBusy)
+    }
+    private var unconfirmedCameraderieRelease: Long? = null
+    private var cameraderieRelease: GalleryBleRelease? = null
+    internal fun cameraderieHandoffBlock(): String? {
+        if (cameraderieRelease != null) return "Waiting for the camera’s Bluetooth connection to close."
+        if (galleryOnly) return "Close the current Gallery session first."
+        if (secondaryCamera?.hasOpenGatt == true) return "Disconnect the second camera before opening Cameraderie."
+        if (!dji.hasOpenGatt && unconfirmedCameraderieRelease != null && bluetoothEnabled)
+            return "Reconnect the camera in Devices before trying the handoff again."
+        return cameraOwnership.companionHandoffBlock(
+            dji.hasOpenGatt, cameraEvidence(), dji.waking, takeMacros.executing, sonyWifi.active,
+        )
+    }
+
+    internal fun releaseCameraForCameraderie(complete: (String?) -> Unit) {
+        cameraderieHandoffBlock()?.let { complete(it); return }
+        val linkOpenedAt = dji.controlLinkOpenedAtNanos
+        val watcher = if (dji.hasOpenGatt) {
+            val camera = dji.controlCamera
+            if (camera == null) {
+                complete("The camera connection changed. Try opening Cameraderie again.")
+                return
+            }
+            try {
+                val device = adapter.getRemoteDevice(camera.address)
+                GalleryBleRelease(this, device) { log(it.replace("Gallery BLE", "Cameraderie BLE")) }
+                    .also { it.watch() }
+            } catch (_: RuntimeException) {
+                complete("Couldn’t observe the camera’s Bluetooth connection. Check Bluetooth access.")
+                return
+            }
+        } else null
+        if (watcher != null) {
+            cameraderieRelease = watcher
+            unconfirmedCameraderieRelease = linkOpenedAt
+        }
+        if (watcher != null || dji.scanning) {
+            rearmRemoteInput()
+            try {
+                dji.disconnect()
+                log("Camera client closed for Cameraderie. Reconnect manually from Devices.")
+            } catch (_: RuntimeException) {
+                cameraderieRelease?.close()
+                cameraderieRelease = null
+                complete("Couldn’t release the camera connection. Check Bluetooth and try again.")
+                return
+            }
+        }
+        if (watcher == null) {
+            complete(null)
+            return
+        }
+        watcher.await(onReleased = {
+            cameraderieRelease = null
+            if (!dji.hasOpenGatt && unconfirmedCameraderieRelease == linkOpenedAt) {
+                unconfirmedCameraderieRelease = null
+            }
+            complete(null)
+        }, onTimeout = {
+            cameraderieRelease = null
+            complete("Android didn’t confirm the camera disconnect. Reconnect in Devices before trying again.")
+        })
+    }
+
+    /** Acquires ownership before releasing R-SDK. The separate gallery client starts afterward. */
+    fun acquireGallery(): CameraSessionOwnership.Lease {
+        return acquireCameraSession(false)
+    }
+    internal fun reserveGalleryOnly(): CameraSessionOwnership.Lease {
+        check(galleryOnly && !active)
+        val lease = cameraOwnership.reserveStandaloneGallery()
+        pauseRemoteInput()
+        return lease
+    }
+    internal fun checkGalleryCamera(lease: CameraSessionOwnership.Lease, resolved: (GalleryPreflight.Outcome)->Unit) {
+        check(galleryOnly && cameraOwnership.isCurrent(lease) && lease.galleryPreflightPending && galleryCheck == null)
+        check(dji.hasAuthorizedBookmark)
+        dji.connectSaved()
+        galleryCheck = GalleryCheck(lease, SystemClock.elapsedRealtime()+27000, resolved)
+    }
+    internal fun releaseGalleryPreflightLink(lease: CameraSessionOwnership.Lease) {
+        check(galleryOnly && dji.session.profile?.id == 0xFF55)
+        check(cameraOwnership.authorizeGalleryHandoff(lease,cameraEvidence()))
+        dji.disconnect()
+        log("Gallery-only status check confirmed an awake idle camera; releasing status link")
+    }
+    private fun pauseRemoteInput() {
+        markGamepadCutover()
+        takeMacros.cancel("Camera session changed. Press again when ready.")
+        combined.clear()
+        if (remoteUsesDesktop) desktop.stop()
+        fenceCasioInput(SystemClock.elapsedRealtimeNanos())
+        galleryInput.beginPause(decoder.pressedKeys())
+        decoder.reset(); coordinator.resetInput()
+    }
+    fun acquireZoom(): CameraSessionOwnership.Lease = acquireCameraSession(true)
+    private fun acquireCameraSession(zoom: Boolean): CameraSessionOwnership.Lease {
+        check(secondaryCamera?.hasOpenGatt != true) { "Disconnect the second camera before opening this camera session." }
+        val lease = if(zoom) cameraOwnership.enterZoom(active,cameraEvidence()) else cameraOwnership.enter(active,cameraEvidence())
+        pauseRemoteInput()
+        try { dji.disconnect() } catch(error: Exception) {
+            cameraOwnership.stop(); galleryInput.finishPause(); decoder.reset(); coordinator.resetInput()
+            log("Gallery handoff could not release the camera session; no gallery transport was opened")
+            if(error is SecurityException) throw SecurityException("Bluetooth access was lost during gallery handoff")
+            throw IllegalStateException("Reconnect the camera before opening gallery")
+        }
+        log("Camera ${if(zoom) "zoom test" else "gallery"} transition started; remote camera actions suspended")
+        return lease
+    }
+    /** Gallery controller must close all of its resources before calling this. */
+    fun releaseGallery(lease: CameraSessionOwnership.Lease) {
+        if (!cameraOwnership.isCurrent(lease)) return
+        if (galleryCheck?.lease === lease) galleryCheck = null
+        if (!lease.bridgeWasActive && dji.hasOpenGatt) {
+            try { dji.disconnect() } catch (_: SecurityException) { log("Permission revoked during gallery status check") }
+        }
+        fenceCasioInput(SystemClock.elapsedRealtimeNanos())
+        decoder.reset(); coordinator.resetInput()
+        if (!cameraOwnership.exit(lease)) { if(cameraOwnership.owner==CameraSessionOwnership.Owner.BRIDGE) galleryInput.finishPause(); return }
+        restoringGalleryLease = lease; restoreDeadline = SystemClock.elapsedRealtime()+30000
+        if (!active) { cameraOwnership.stop(); restoringGalleryLease = null; galleryInput.finishPause(); return }
+        try { dji.connectSaved() } catch (error: Exception) {
+            cameraOwnership.restorationFailed(lease,"Bridge reconnection failed. Power on the camera, leave playback, then select Reconnect camera.")
+            log("Gallery closed; bridge reconnection failed. Reconnect camera to retry.")
+            galleryController?.restorationFailed(0,if(error is SecurityException) GalleryConnectFlow.Category.PERMISSION else GalleryConnectFlow.Category.STATE_LOST)
+        }
+    }
+    fun releaseZoom(lease: CameraSessionOwnership.Lease) = releaseGallery(lease)
+    private fun bridgeCameraAction(block: () -> Unit) = safely {
+        check(cameraOwnership.bridgeActionsAllowed) { "Close the camera test or gallery before using bridge camera controls" }
+        block()
+    }
+    val logs get() = history.joinToString("\n")
+    val nameRestorePending get() = sony.hasNameJournal()
+    val sonyBondRecovery get() = sony.useLeBondRecovery
+    fun setSonyBondRecovery(enabled: Boolean) { sony.useLeBondRecovery = enabled; log("Experimental Sony LE bond recovery enabled=$enabled; only during explicit pairing") }
+    val remoteActionsArmed get() = coordinator.remoteActionsArmed
+    val sonyPairingWindowState get() = sony.pairingWindowState
+    val sonyPairingWindowRemainingSeconds get() = sony.pairingWindowRemainingSeconds
+    val sonySavedBondState get() = sony.savedPeerBondState
+    val sonyInputReceivedOnConnection get() = sony.inputReceivedOnConnection
+    private val mappingPrefs by lazy { getSharedPreferences("mappings", Context.MODE_PRIVATE) }
+    private val namedProfiles by lazy {
+        NamedRemoteProfiles(getSharedPreferences("remote_profiles", Context.MODE_PRIVATE), mappingPrefs) { id ->
+            getSharedPreferences("remote_profile_$id", Context.MODE_PRIVATE)
+        }
+    }
+    private val profilePrefs get() = namedProfiles.settings
+    internal val savedRemoteProfiles get() = namedProfiles.profiles
+    internal val activeRemoteProfile get() = namedProfiles.active
+
+    internal fun exportRemoteProfile() = namedProfiles.exportActive()
+    internal fun importRemoteProfile(document: PortableRemoteProfile.Document) = namedProfiles.importProfile(document)
+
+    internal fun createNamedRemoteProfile(
+        name: String,
+        copyCurrent: Boolean = false,
+        template: NamedRemoteProfiles.Template? = null,
+    ): String? {
+        val trimmed = name.trim()
+        namedProfiles.nameError(trimmed)?.let { return it }
+        if (!prepareRemoteChange()) return remoteFeedback
+        val previousDesktop = desktopAddress
+        val created = when {
+            template != null -> namedProfiles.createTemplate(trimmed, template)
+            copyCurrent -> namedProfiles.createCopy(trimmed)
+            else -> namedProfiles.createBlank(trimmed)
+        }
+        if (!created) return "Couldn’t save the profile. Check phone storage and retry."
+        applyNamedRemoteProfile(previousDesktop)
+        return null
+    }
+
+    internal fun renameNamedRemoteProfile(name: String): String? {
+        val trimmed = name.trim()
+        namedProfiles.nameError(trimmed, activeRemoteProfile.id)?.let { return it }
+        if (!namedProfiles.renameActive(trimmed)) return "Couldn’t rename the profile. Check phone storage and retry."
+        refreshBridgeProfileNotification()
+        return null
+    }
+
+    internal fun selectNamedRemoteProfile(profile: NamedRemoteProfiles.Profile) {
+        if (profile == activeRemoteProfile || !prepareRemoteChange()) return
+        val previousDesktop = desktopAddress
+        if (!namedProfiles.select(profile)) {
+            remoteFeedback = "Couldn’t switch profiles. Try again."
+            return
+        }
+        applyNamedRemoteProfile(previousDesktop)
+    }
+
+    private fun applyNamedRemoteProfile(previousDesktop: String?) {
+        loadRemoteProfileSettings()
+        gadgetbridgeFeedback = ""
+        refreshGadgetbridgeInput()
+        resetCasioProfileActions()
+        if (desktopAddress != previousDesktop) {
+            desktopResumeTarget = null
+            desktop.stop()
+        } else releaseDesktopIfUnused()
+        refreshBridgeProfileNotification()
+    }
+
+    private fun loadRemoteProfileSettings() {
+        coordinator.extendedControls = profilePrefs.getBoolean("extended",false)
+        coordinator.modeAwareShutter = profilePrefs.getBoolean("mode_aware_shutter",false)
+        coordinator.zoomThreshold = profilePrefs.getInt("zoom_threshold",0x50).coerceIn(0,255)
+        val savedProfile = profilePrefs.getString("remote_profile",null)
+        coordinator.selectProfile(RemoteProfile.entries.firstOrNull { it.name == savedProfile } ?: RemoteProfile.CAMERA)
+        mediaTarget = profilePrefs.getString("media_target",null)
+        for (key in assignableRemoteKeys) {
+            val camera = profilePrefs.getString(key.name, null)
+            val media = profilePrefs.getString("media_${key.name}", null)
+            val desktop = profilePrefs.getString("desktop_${key.name}", null)
+            coordinator.setMapping(key, MappingAction.entries.firstOrNull { it.name == camera }
+                ?: BridgeCoordinator.defaultMapping(key))
+            coordinator.setMediaMapping(key, MediaMappingAction.entries.firstOrNull { it.name == media }
+                ?: BridgeCoordinator.defaultMediaMapping(key))
+            coordinator.setMediaMapping(key, MediaMappingAction.options(forDesktop = true).firstOrNull { it.name == desktop }
+                ?: BridgeCoordinator.defaultMediaMapping(key), RemoteProfile.DESKTOP_MEDIA)
+        }
+    }
+
+    private fun refreshBridgeProfileNotification() {
+        if (active && cameraOwnership.bridgeActionsAllowed) showGalleryQueueProgress(null)
+    }
+    val firmZoomPress get() = coordinator.zoomThreshold >= 0x50
+    fun requireFirmZoomPress(enabled: Boolean) { if (firmZoomPress == enabled) return; rearmRemoteInput(); coordinator.zoomThreshold = if (enabled) 0x50 else 0; profilePrefs.edit().putInt("zoom_threshold",coordinator.zoomThreshold).apply(); log("Firm T/W press required=$enabled") }
+    val extendedControls get() = coordinator.extendedControls
+    fun enableExtendedControls(enabled: Boolean) { coordinator.extendedControls = enabled; profilePrefs.edit().putBoolean("extended",enabled).apply(); log("C1 and shutter controls enabled=$enabled; physical validation required") }
+    val modeAwareShutter get() = coordinator.modeAwareShutter
+    fun enableModeAwareShutter(enabled: Boolean) {
+        coordinator.modeAwareShutter = enabled
+        profilePrefs.edit().putBoolean("mode_aware_shutter",enabled).apply()
+        log("Full shutter follows the active camera mode=$enabled; half-press and release have no action")
+    }
+    private fun gripExplicitCapture(action: MappingAction, modeAware: Boolean) = when {
+        modeAware -> null
+        action == MappingAction.CAPTURE_PHOTO -> SonyCapture.PHOTO
+        action == MappingAction.START_RECORDING -> SonyCapture.START
+        action == MappingAction.STOP_RECORDING -> SonyCapture.STOP
+        else -> null
+    }
+
+    internal fun gripCameraTarget(key: SonyKey) = profilePrefs.getString(key.cameraTargetKey, null)
+
+    internal fun gripCameraChoices(key: SonyKey, action: MappingAction): Map<String, String> =
+        mappedCameraChoices(action, modeAware = key == SonyKey.SHUTTER_FULL && modeAwareShutter)
+
+    private fun mappedCameraChoices(action: MappingAction, modeAware: Boolean): Map<String, String> = buildMap {
+        if (action == MappingAction.UNASSIGNED) return@buildMap
+        dji.savedCameras.forEach { put(it.address, it.name) }
+        val wifiKey = sonyWifi.cameraKey
+        val capture = gripExplicitCapture(action, modeAware)
+        if (wifiKey != null && capture != null && sonyWifi.supports(capture)) put(wifiKey, sonyWifi.cameraName)
+        if (capture != null || action.shootingMode() != null) insta360.key?.let { put(it, "Insta360 X4") }
+    }
+
+    private fun gripCameraStatus(target: String?, action: MappingAction, modeAware: Boolean) =
+        when {
+            target.isInsta360Target() -> insta360Status(target, gripExplicitCapture(action, modeAware) != null || action.shootingMode() != null)
+            target?.startsWith(SONY_CAMERA_PREFIX) == true -> sonyWifiStatus(target, gripExplicitCapture(action, modeAware))
+            else -> djiCameraStatus(target, gamepadDjiLink(target))
+        }
+
+    internal fun gripCameraLabel(key: SonyKey, action: MappingAction,
+        modeAware: Boolean = key == SonyKey.SHUTTER_FULL && modeAwareShutter && action == MappingAction.CAPTURE_PHOTO,
+    ): String = gripCameraStatus(gripCameraTarget(key), action, modeAware).label
+
+    internal fun setMapping(key: SonyKey, action: MappingAction, target: String?): Boolean {
+        if (target != null && target !in gripCameraChoices(key, action)) {
+            remoteFeedback = "That camera control is unavailable. Choose another camera or reconnect it."
+            return false
+        }
+        if (coordinator.mapping(key) == action && gripCameraTarget(key) == target) return true
+        if (!prepareRemoteChange()) return false
+        coordinator.setMapping(key, action)
+        profilePrefs.edit().putString(key.name, action.name).putString(key.cameraTargetKey, target).apply()
+        return true
+    }
+
+    internal fun mapping(key: SonyKey) = coordinator.mapping(key)
+
+    private fun dispatchGripCamera(key: SonyKey, action: MappingAction, modeAware: Boolean, target: String?) {
+        if (action == MappingAction.UNASSIGNED) {
+            coordinator.dispatchCameraAction(action, key.name)
+            return
+        }
+        val status = gripCameraStatus(target, action, modeAware)
+        if (status.problem != null) {
+            coordinator.reportBlockedOutput(status.label)
+            return
+        }
+        fun fresh(readyAt: Long): Boolean {
+            if (sonyInputReceivedAt > readyAt) return true
+            coordinator.reportBlockedOutput("Camera connection changed. Press the grip button again.")
+            return false
+        }
+        if (target != null && target.isInsta360Target()) {
+            val revision = gamepadRevision
+            dispatchInsta360(target, gripExplicitCapture(action, modeAware), action.shootingMode(),
+                sonyInputReceivedAt, ShutterInput.SONY) { delivery ->
+                if (revision == gamepadRevision) remoteFeedback = delivery.detail
+                confirmMappingDelivery(delivery)
+                log("${key.name} · ${delivery.detail}")
+            }
+            return
+        }
+        if (target?.startsWith(SONY_CAMERA_PREFIX) == true) {
+            if (!fresh(sonyWifi.controlsReadyAtNanos)) return
+            val capture = gripExplicitCapture(action, modeAware) ?: return
+            val revision = gamepadRevision
+            sonyWifi.capture(target, capture, gamepad = false) { delivery ->
+                if (revision == gamepadRevision) remoteFeedback = delivery.detail
+                confirmMappingDelivery(delivery)
+                log("${key.name} · ${delivery.detail}")
+            }
+            return
+        }
+        val client = gamepadDjiLink(target) ?: return
+        if (!fresh(client.controlLinkOpenedAtNanos)) return
+        client.remoteAction {
+            if (modeAware) client.session.shutterByMode(::confirmMappingDelivery)
+            else coordinator.dispatchCameraAction(action, key.name, ::confirmMappingDelivery, session = client.session)
+        }
+        remoteFeedback = if (client === dji) client.session.lastCommand
+            else "${status.name} · ${client.session.lastCommand}"
+    }
+    internal fun mediaMapping(key: SonyKey) = coordinator.mediaMapping(key, remoteProfile)
+    internal fun setMediaMapping(key: SonyKey, action: MediaMappingAction) {
+        if (mediaMapping(key) == action || !prepareRemoteChange()) return
+        coordinator.setMediaMapping(key, action, remoteProfile)
+        profilePrefs.edit().putString(mediaMappingPref(key), action.name).apply()
+        releaseDesktopIfUnused()
+    }
+
+    private fun mediaMappingPref(key: SonyKey) =
+        if (remoteProfile == RemoteProfile.DESKTOP_MEDIA) "desktop_${key.name}" else "media_${key.name}"
+    internal fun selectRemoteProfile(profile: RemoteProfile) {
+        if (profile == remoteProfile || !prepareRemoteChange()) return
+        coordinator.selectProfile(profile)
+        profilePrefs.edit().putString("remote_profile",profile.name).apply()
+        resetCasioProfileActions()
+        releaseDesktopIfUnused()
+        refreshBridgeProfileNotification()
+    }
+
+    internal fun desktopComputers() = desktop.computers()
+
+    internal fun selectDesktopComputer(address: String) {
+        if (address == desktopAddress || !prepareRemoteChange()) return
+        val computer = desktopComputers().firstOrNull { it.address == address } ?: return
+        desktopResumeTarget = null
+        desktop.stop()
+        profilePrefs.edit().putString("desktop_target", address).putString("desktop_target_name", computer.name)
+            .remove(PortableRemoteProfile.DESKTOP_REASSIGN).apply()
+        refreshBridgeProfileNotification()
+    }
+
+    private fun desktopAvailable() =
+        active && remoteUsesDesktop && cameraOwnership.bridgeActionsAllowed && hasPermissions() && bluetoothEnabled
+
+    internal fun connectDesktop() {
+        desktopResumeTarget = null
+        if (!desktopAvailable()) return
+        val address = desktopAddress ?: return
+        if (!prepareRemoteChange()) return
+        desktop.connect(address)
+    }
+
+    internal fun pairDesktop(onReady: () -> Unit): Boolean {
+        if (!active || !cameraOwnership.bridgeActionsAllowed || !hasPermissions() || !bluetoothEnabled) {
+            remoteFeedback = "Turn on the bridge and Bluetooth before pairing a laptop."
+            return false
+        }
+        if (!prepareRemoteChange()) return false
+        desktopResumeTarget = null
+        desktop.pair(onReady)
+        return true
+    }
+
+    internal fun suspendDesktop() {
+        if (!desktopConnected && !desktopConnecting) return
+        desktopResumeTarget = desktopAddress?.takeIf { remoteUsesDesktop }
+            ?.let { DesktopResumeTarget(it, activeRemoteProfile.id, remoteProfile) }
+        desktop.stop("Desktop paused while OpenBridge is in the background.")
+    }
+
+    internal fun resumeDesktop() {
+        val saved = desktopResumeTarget ?: return
+        desktopResumeTarget = null
+        val current = DesktopResumeTarget(desktopAddress.orEmpty(), activeRemoteProfile.id, remoteProfile)
+        if (saved != current || !desktopAvailable()) {
+            desktop.stop()
+            return
+        }
+        desktop.connect(saved.address)
+    }
+
+    internal fun disconnectDesktop() {
+        desktopResumeTarget = null
+        desktop.stop()
+        remoteFeedback = ""
+    }
+
+    private fun releaseDesktopIfUnused() {
+        if (!desktopConnected && !desktopConnecting && desktopResumeTarget == null) return
+        if (remoteUsesDesktop) return
+        desktopResumeTarget = null
+        desktop.stop()
+    }
+    internal fun pairedCasioWatches() = casio.pairedWatches()
+    internal val controlInputsPaused get() = !cameraOwnership.bridgeActionsAllowed || !remoteActionsArmed
+    internal val pairedSonyGrip get() = sony.savedPeerBonded
+    internal val sonyGripReady get() = active && !controlInputsPaused && runCatching { sony.pairingLinkReady }.getOrDefault(false)
+    internal val casioConnected get() = active && casio.connected
+    internal val casioListenerState get() = when {
+        !active -> "Bridge off"
+        controlInputsPaused -> "Remote actions paused"
+        else -> casio.status
+    }
+
+    internal var casioHandsFreeContext = Any()
+        private set
+
+    private fun resetCasioProfileActions() {
+        fenceCasioInput(SystemClock.elapsedRealtimeNanos())
+        casioHandsFreeContext = Any()
+        CasioHandsFreeService.disarm(this)
+        cnctShortcuts.cancel()
+        casioFeedback = ""
+    }
+
+    internal fun selectCasioWatch(address: String?) {
+        if (address == casioWatchAddress || !prepareRemoteChange()) return
+        if (address != null && pairedCasioWatches().none { it.address == address }) return
+        mappingPrefs.edit().putString("casio_watch", address).apply()
+        resetCasioProfileActions()
+        releaseDesktopIfUnused()
+        if (active && address != null) casio.start(address) else casio.stop()
+    }
+
+    internal fun setCasioShortAction(action: CasioShortAction, routine: RoutineRef? = null, cameraTarget: String? = null): Boolean {
+        if (!canAssignRoutine("casio_short_routine", routine)) return false
+        if ((action == CasioShortAction.ROUTINE && routine !in routines) ||
+            (cameraTarget != null && action.cameraAction?.let { cameraTarget in gamepadCameraChoices(it) } != true)) {
+            remoteFeedback = "The selected camera control or routine is unavailable."
+            return false
+        }
+        if (action == casioShortAction && routine == casioShortRoutine && cameraTarget == casioShortCameraTarget) return true
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putString("casio_short_action", action.name)
+            .putBoolean("casio_short_capture", action == CasioShortAction.SHUTTER)
+            .putString(CasioShortAction.CAMERA_TARGET_KEY, cameraTarget)
+            .putString("casio_short_routine", routine?.id).apply()
+        releaseDesktopIfUnused()
+        casioFeedback = ""
+        return true
+    }
+
+    internal val casioFindRoutine get() = if (casioFindAction == CasioFindAction.ROUTINE)
+        findRoutine(profilePrefs.getString("casio_find_routine", null)) else null
+    internal val casioHoldsSwapped get() = profilePrefs.getBoolean("casio_holds_swapped", false)
+
+    internal fun setCasioHoldsSwapped(swapped: Boolean) {
+        if (swapped == casioHoldsSwapped || !prepareRemoteChange()) return
+        profilePrefs.edit().putBoolean("casio_holds_swapped", swapped).apply()
+        resetCasioProfileActions()
+    }
+
+    internal fun setCasioFindAction(action: CasioFindAction, routine: RoutineRef? = null) {
+        if (action == casioFindAction && routine == casioFindRoutine) return
+        if (action == CasioFindAction.ROUTINE && (routine == null || !canAssignRoutine("casio_find_routine", routine))) return
+        if (!prepareRemoteChange()) return
+        profilePrefs.edit().putString("casio_find_action", action.name)
+            .putBoolean("casio_find_switch", action == CasioFindAction.NEXT_TARGET)
+            .putString("casio_find_routine", routine?.id).apply()
+        casioFeedback = ""
+    }
+
+    internal fun setCasioCnctAction(
+        action: CasioCnctAction, value: String? = null, cameraTarget: String? = null,
+    ): Boolean {
+        val normalized = when (val command = action.command) {
+            is CnctCommand.Shortcut -> command.normalize(value.orEmpty()) ?: return false
+            CnctCommand.SavedRoutine -> findRoutine(value)?.id ?: return false
+            else -> null
+        }
+        if (cameraTarget != null && cameraTarget !in casioCnctCameraChoices(action)) {
+            remoteFeedback = "That camera control is unavailable. Choose another camera or reconnect it."
+            return false
+        }
+        val routine = when (val command = action.command) {
+            CnctCommand.SavedRoutine -> findRoutine(normalized)
+            is CnctCommand.Macro -> command.take.routine
+            else -> null
+        }
+        if (!canAssignRoutine("casio_cnct_value", routine)) return false
+        if (action == CasioCnctAction.OPEN_APP && routines.any {
+                phoneActionKey(takeMacroSettings(it)) == (PhoneControl.OPEN_APP to normalized) &&
+                    it.id in routineBindings().values
+            }) {
+            remoteFeedback = "This app shortcut is already assigned to another input."
+            return false
+        }
+        if (action == casioCnctAction && normalized == cnctValue && cameraTarget == casioCnctCameraTarget) return true
+        if (!prepareRemoteChange()) return false
+        profilePrefs.edit().putString("casio_cnct_action", action.name).putString("casio_cnct_value", normalized)
+            .putString(CasioCnctAction.CAMERA_TARGET_KEY, cameraTarget).apply()
+        resetCasioProfileActions()
+        releaseDesktopIfUnused()
+        return true
+    }
+
+    internal fun mediaTargets() = mediaOutput.targets()
+    internal fun mediaRouteSummaries(players: Set<String>) = mediaOutput.routeSummaries(players)
+    internal fun loadPhoneAudioDevices(update: (List<String>) -> Unit) = mediaOutput.loadPhoneAudioDevices(update)
+    internal fun mediaTargetLabel(name: String) = mediaOutput.label(name)
+    internal fun selectMediaTarget(target: String) {
+        if (target !in mediaTargets()) {
+            remoteFeedback = "The media app is no longer available. Choose an active app."
+            return
+        }
+        if (target == mediaTarget) return
+        val share = shareRockerPlayback
+        val rockerOutputs = RockerMode.entries.map { mode ->
+            rockerRoute(mode).playbackOutput(savedRockerPlayer(mode) ?: target)
+        }
+        if (!share && rockerOutputs.first() != null && rockerOutputs.first() == rockerOutputs.last()) {
+            remoteFeedback = "Give Zoom and Focus different playback outputs under Remote → Routing and assignments."
+            return
+        }
+        if (!prepareRemoteChange()) return
+        mediaTarget = target
+        profilePrefs.edit().putString("media_target",target).apply()
+        refreshBridgeProfileNotification()
+    }
+    internal fun restoreRemoteMappings() {
+        if (remoteProfile == RemoteProfile.COMBINED || !prepareRemoteChange()) return
+        val edit = profilePrefs.edit()
+        for (key in assignableRemoteKeys) {
+            if (remoteProfile == RemoteProfile.CAMERA) {
+                coordinator.setMapping(key,BridgeCoordinator.defaultMapping(key))
+                edit.remove(key.name).remove(key.cameraTargetKey)
+            } else {
+                coordinator.setMediaMapping(key, BridgeCoordinator.defaultMediaMapping(key), remoteProfile)
+                edit.remove(mediaMappingPref(key))
+            }
+        }
+        edit.apply()
+        releaseDesktopIfUnused()
+        remoteFeedback = "Default button mappings restored."
+    }
+    private fun prepareRemoteChange(): Boolean {
+        if (!cameraOwnership.bridgeActionsAllowed) {
+            remoteFeedback = "Close the camera gallery or test before changing the remote."
+            return false
+        }
+        if (insta360.busy || sonyWifi.busy || !dji.discardUnsentRemoteActions() || secondaryCamera?.discardUnsentRemoteActions() == false) {
+            remoteFeedback = "Wait for the camera command to finish sending, then try again."
+            return false
+        }
+        val hadRoutine = routineArmed || takeMacros.executing
+        rearmRemoteInput()
+        if (!inputIdentificationActive) resetInputIdentificationResults()
+        if (!hadRoutine) takeMacros.clear()
+        combined.clear()
+        remoteFeedback = ""
+        return true
+    }
+    private fun rearmRemoteInput() {
+        cutOverRemoteInput(SystemClock.elapsedRealtimeNanos())
+        takeMacros.cancel("Remote or target connection changed. Press again when ready.")
+    }
+
+    private fun fenceCasioInput(cutoverNanos: Long, keepRideHighlights: Boolean = false) {
+        casioAcceptAfter = maxOf(casioAcceptAfter, cutoverNanos)
+        if (!keepRideHighlights) casioRideHighlightAcceptAfter = casioAcceptAfter
+        casioPhoneActions = null
+    }
+
+    private fun cutOverRemoteInput(cutoverNanos: Long, keepCasioRideHighlights: Boolean = false) {
+        markGamepadCutover()
+        refreshGadgetbridgeInput()
+        fenceCasioInput(cutoverNanos, keepCasioRideHighlights)
+        galleryInput.cutOver(decoder.pressedKeys(),casioAcceptAfter)
+        coordinator.resetInput()
+        if (inputIdentificationActive) resetInputIdentificationResults()
+    }
+    private fun refreshMediaAccess() {
+        val granted = mediaAccessGranted
+        if (granted == mediaAccessAtLastCheck) return
+        mediaAccessAtLastCheck = granted
+        rearmRemoteInput()
+        remoteFeedback = if (granted) "" else "Android media access is off."
+    }
+    val requiredPermissions get() = PermissionPolicy.required(Build.VERSION.SDK_INT).toTypedArray()
+    fun hasPermissions() = requiredPermissions.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+    private val adapter get() = getSystemService(BluetoothManager::class.java).adapter
+    val bluetoothEnabled get() = adapter?.isEnabled == true
+
+    override fun onCreate() {
+        super.onCreate()
+        routineAlarm.register()
+        // Raw Sony packets are retained in a private per-run log, never uploaded.
+        val logDir = java.io.File(filesDir,"logs").apply { mkdirs() }
+        val existing = logDir.listFiles()?.sortedBy { it.lastModified() } ?: emptyList()
+        existing.dropLast(4).forEach { it.delete() }
+        fileLog = java.io.File(logDir,"bridge-${System.currentTimeMillis()}.log").bufferedWriter()
+        startupLog("Bridge service lifecycle event=CREATE active=false startup_requested=false")
+        RideSessionService.state.observeForever(routineRideObserver)
+        ContextCompat.registerReceiver(this, microphoneDetach, IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+        dji = DjiCameraClient(this, getSharedPreferences("dji", Context.MODE_PRIVATE),
+            log = ::log, changed = { observeRoutineCameraState(RoutineCameraLink.PRIMARY) }, onControlLinkOpened = { openedAt ->
+            cutOverRemoteInput(openedAt, keepCasioRideHighlights = true)
+            takeMacros.cameraConnectionChanged()
+            scheduleBridgeTick()
+        }, onControlLinkClosed = {
+            cutOverRemoteInput(SystemClock.elapsedRealtimeNanos(), keepCasioRideHighlights = true)
+            // The session reports an in-flight recording result. The step owns its failure policy.
+            takeMacros.cameraConnectionChanged()
+        })
+        coordinator = BridgeCoordinator(dji.session,::log) { cameraOwnership.bridgeActionsAllowed }
+        loadRemoteProfileSettings()
+        coordinator.cameraDestination = { activeCameraDestination() }
+        coordinator.sonyCameraDestination = ::gripCameraLabel
+        coordinator.sonyCameraOutput = { key, action, modeAware ->
+            dispatchGripCamera(key, action, modeAware, gripCameraTarget(key))
+        }
+        coordinator.mediaOutput = { action ->
+            remoteFeedback = timedMedia("Sony", sonyInputReceivedAt, mediaTarget, action).detail
+            log(remoteFeedback)
+        }
+        coordinator.desktopOutput = { action ->
+            remoteFeedback = timedDesktopMedia("Sony", sonyInputReceivedAt, action).detail
+            if (remoteFeedback.isNotBlank()) log(remoteFeedback)
+        }
+        coordinator.sonyShutterBlock = { shutterBlock(ShutterInput.SONY) }
+        coordinator.reportBlockedOutput = { remoteFeedback = it; log(it) }
+        coordinator.rockerBlock = { mode ->
+            if (mode == RockerMode.FOCUS && rockerPlaybackOwner(mode, rockerRoute(mode), rockerPlayer(mode)) != null) {
+                "This playback output is reserved for the Zoom rocker."
+            } else null
+        }
+        coordinator.combinedOutput = { dispatchCombined() }
+        coordinator.playbackDestination = ::gripPlaybackDestination
+        coordinator.combinedPreview = { combinedDestination(ShutterInput.SONY) }
+        coordinator.rideMarkerKey = { sonyRideMarkerKey }
+        coordinator.sessionOutput = { action ->
+            remoteFeedback = "Saving ride highlight…"
+            val revision = gamepadRevision
+            RideSessionService.dispatch(action, sonyInputReceivedAt.takeIf { it > 0 }) { delivery ->
+                if (gamepadRevision == revision) remoteFeedback = delivery.detail
+                confirmMappingDelivery(delivery)
+                log("Sony · ${delivery.detail}")
+            }
+        }
+        coordinator.sonyRoutine = { sonyTakeMacro(it) }
+        coordinator.bankRoutine = ::bankTakeMacro
+        coordinator.routineLabel = ::routineName
+        coordinator.routineDestination = ::routineDestinations
+        coordinator.sonyRoutineOutput = { take ->
+            runTakeMacro(take, receivedAtNanos = sonyInputReceivedAt.takeIf { it > 0 }, confirmMapping = true,
+                shutterInput = ShutterInput.SONY)?.let { remoteFeedback = it }
+        }
+        coordinator.rockerRoute = ::rockerRoute
+        coordinator.wholeGripRouting = { wholeGripRouting }
+        coordinator.bankMediaMapping = ::bankMediaAction
+        coordinator.bankCameraMapping = ::bankCameraAction
+        coordinator.bankCameraDestination = { mode, action -> gripCameraStatus(bankCameraTarget(mode), action, modeAware = false).label }
+        coordinator.bankCameraOutput = { mode, key, action ->
+            dispatchGripCamera(key, action, modeAware = false, target = bankCameraTarget(mode))
+        }
+        coordinator.rockerMediaOutput = { mode, action ->
+            remoteFeedback = timedMedia("Sony", sonyInputReceivedAt, rockerPlayer(mode), action).detail
+            log(remoteFeedback)
+        }
+        coordinator.rockerCameraOutput = { action ->
+            dji.remoteAction { coordinator.dispatchCameraAction(action, "Sony rocker", ::confirmMappingDelivery) }
+            remoteFeedback = dji.session.lastCommand
+        }
+        sony = SonyPeripheral(this,::log,::updateSonyState,
+            ::acceptRemotePacket,{
+                sonyPairingCompletion.resetQuietPeriod()
+                rearmRemoteInput()
+                decoder.reset()
+            }, sonyPairingCompletion::confirmBond)
+        // These actions are system-protected. Bluetooth can run under a separate privileged UID.
+        if (Build.VERSION.SDK_INT >= 36) {
+            registerReceiver(receiver,IntentFilter().apply {
+                addAction(BluetoothAdapter.ACTION_STATE_CHANGED); addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+                addAction(BluetoothDevice.ACTION_ENCRYPTION_CHANGE)
+                if (Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
+                    addAction(BluetoothDevice.ACTION_KEY_MISSING)
+                }
+                addAction(BluetoothDevice.ACTION_PAIRING_REQUEST); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            },Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(receiver,IntentFilter().apply {
+                addAction(BluetoothAdapter.ACTION_STATE_CHANGED); addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+                addAction(BluetoothDevice.ACTION_PAIRING_REQUEST); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            })
+        }
+        log("OpenBridge ready. Waiting for live device state. No automatic recording or command replay.")
+    }
+    private fun updateSonyState(detail: String, connected: Boolean, bonded: Boolean) {
+        sonyState = detail
+        sonyConnected = connected
+        sonyBonded = bonded
+        if (!remoteActionsArmed && connected && bonded && sony.pairingLinkReady) {
+            sonyPairingCompletion.confirmBond()
+        }
+    }
+
+    private var sonyInputReceivedAt = 0L
+
+    private fun timedMedia(input: String, receivedAt: Long, target: String?, action: MediaMappingAction, confirm: Boolean = true): TargetDelivery {
+        val delivery = mediaOutput.dispatch(target, action)
+        recordBleMediaTiming(input, "phone", receivedAt, action, delivery)
+        if (confirm) confirmMappingDelivery(delivery)
+        return delivery
+    }
+
+    private fun timedDesktopMedia(input: String, receivedAt: Long, action: MediaMappingAction, confirm: Boolean = true): TargetDelivery {
+        val delivery = desktop.dispatch(action)
+        recordBleMediaTiming(input, "desktop", receivedAt, action, delivery)
+        if (confirm) confirmMappingDelivery(delivery)
+        return delivery
+    }
+
+    private fun recordBleMediaTiming(
+        input: String, output: String, receivedAt: Long, action: MediaMappingAction, delivery: TargetDelivery,
+    ) {
+        if (receivedAt <= 0) return
+        val ageMs = (SystemClock.elapsedRealtimeNanos() - receivedAt) / 1_000_000L
+        logMediaTiming(input, output, action, delivery, receivedAt / 1_000_000L, ageMs, "elapsed")
+    }
+
+    private fun logMediaTiming(
+        input: String, output: String, action: MediaMappingAction, delivery: TargetDelivery,
+        eventMs: Long, ageMs: Long, clock: String,
+    ) {
+        Log.i("OpenGripMediaTiming", "input=$input output=$output action=${action.name} state=${delivery.state} " +
+            "input_to_request_ms=${ageMs.coerceAtLeast(0L)} event_${clock}_ms=$eventMs")
+    }
+
+    private fun acceptRemotePacket(bytes: ByteArray, receivedAtNanos: Long) {
+        if (!active) return
+        if (!remoteActionsArmed) sonyPairingCompletion.resetQuietPeriod()
+        val receivedAtMillis = receivedAtNanos / 1_000_000
+        if (!cameraOwnership.bridgeActionsAllowed) {
+            galleryInput.observePaused(bytes,receivedAtMillis)
+            decoder.reset()
+            coordinator.resetInput()
+            log("Sony input ignored while camera gallery owns the session")
+            return
+        }
+        val event = decoder.decode(bytes,receivedAtMillis)
+        lastButton = if(event == null) "Unknown / suppressed: ${bytes.hex()}" else "${event.key} ${event.edge} intensity=${event.intensity}"
+        log(lastButton)
+        if (event == null) return
+        if (remoteProfile.usesAndroid) refreshMediaAccess()
+        if (!galleryInput.allow(event,receivedAtNanos)) {
+            log("${event.key} ignored until released after a remote or camera transition")
+            return
+        }
+        if (inputIdentificationActive) {
+            identifyInput("Sony grip · ${event.key.label()} · ${event.edge.name.lowercase()}",
+                if (event.edge == Edge.PRESS) IdentifiedControl.Grip(event.key) else null)
+            coordinator.preview(event) { key, action, destination ->
+                if (identifiedControl == IdentifiedControl.Grip(key)) {
+                    identifiedSonyAssignment = listOf(action, destination).filter(String::isNotBlank).joinToString("\n")
+                    identifiedSonyBank = coordinator.activeGripBank
+                }
+            }
+            return
+        }
+        sonyInputReceivedAt = receivedAtNanos
+        try {
+            if (remoteProfile == RemoteProfile.CAMERA) dji.remoteAction { coordinator.accept(event) }
+            else coordinator.accept(event)
+        } finally {
+            sonyInputReceivedAt = 0L
+        }
+    }
+    private fun confirmedRecordingState(client: DjiCameraClient?): Recording {
+        val session = client?.session ?: return Recording.UNKNOWN
+        return if (session.hasFreshStatus && session.camera?.power == 0 && !session.trafficSuspended)
+            session.recording else Recording.UNKNOWN
+    }
+
+    private fun observeRoutineCameraState(link: RoutineCameraLink) {
+        if (!takeMacros.awaitingRecordingChange) return
+        val client = if (link == RoutineCameraLink.PRIMARY) dji else secondaryCamera
+        if (takeMacros.observeRecording(confirmedRecordingState(client), link)) {
+            activateArmedRoutineWake()
+            // Leave the camera callback before any step can issue the next command.
+            scheduleBridgeTick()
+        }
+    }
+
+    internal fun runTakeMacroFromUi(
+        take: RoutineRef,
+        delayMs: Long = 0,
+        description: String = "",
+        recordingTarget: Recording? = null,
+        keepAwakeForCountdown: Boolean = false,
+        wakeAtScheduledTime: Boolean = false,
+    ) {
+        remoteFeedback = when {
+            !active || !cameraOwnership.bridgeActionsAllowed ->
+                "Turn on the bridge and close any camera test before running a routine."
+            recordingTarget != null -> {
+                val target = takeMacroSettings(take).cameraTarget
+                val current = confirmedRecordingState(routineDjiLink(target))
+                if (current == Recording.UNKNOWN) "${routineCameraLabel(target)} · wait for normal Video status."
+                else runTakeMacro(take, delayMs = 15 * 60_000L, description = description,
+                    recordingChange = RecordingRoutineStart(recordingTarget, current)).orEmpty()
+            }
+            else -> runTakeMacro(take, delayMs = delayMs, description = description,
+                keepAwakeForCountdown = keepAwakeForCountdown, wakeAtScheduledTime = wakeAtScheduledTime).orEmpty()
+        }
+    }
+
+    private fun routinePhoneTarget(settings: TakeMacroSettings): String? =
+        if (settings.phoneAction == MediaMappingAction.LIKE_TRACK) SPOTIFY_PACKAGE
+        else settings.phonePlayer.takeIf { settings.usesSelectedPhonePlayer } ?: mediaTarget
+
+    internal fun prepareRideStartRoutine(take: RoutineRef): (String) -> String? {
+        val revision = gamepadRevision
+        val profile = activeRemoteProfile.id
+        val startedAt = SystemClock.elapsedRealtimeNanos()
+        val settings = takeMacroSettings(take)
+        val needsPlayer = settings.usesSelectedPhonePlayer
+        val target = routinePhoneTarget(settings)
+        val player = if (needsPlayer) mediaOutput.routineTargetSession(target) else null
+        val preparedPhone = if (needsPlayer) mediaOutput.prepareRoutineAction(target, settings.phoneAction, player) else null
+        var pending = true
+        return run@{ rideId ->
+            if (!pending) return@run null
+            pending = false
+            val reason = when {
+                !active || !cameraOwnership.bridgeActionsAllowed -> "The bridge is unavailable."
+                activeRemoteProfile.id != profile || gamepadRevision != revision -> "The remote or its target changed."
+                RideSessionService.state.value?.rideId != rideId -> "The ride is no longer active."
+                SystemClock.elapsedRealtimeNanos() - startedAt >= 5_000_000_000L -> "Ride startup took too long."
+                needsPlayer && target == PHONE_PLAYER_REASSIGN -> "Reassign the routine’s phone media app."
+                needsPlayer && mediaOutput.routineTargetSession(target) != player -> "The selected player session changed."
+                else -> runTakeMacro(take, receivedAtNanos = startedAt, preparedPhone = preparedPhone,
+                    rideHighlightAtNanos = null)
+            }
+            reason?.let {
+                "${routineName(take)} · Missed ride start · $it".also { feedback ->
+                    remoteFeedback = feedback
+                    log(feedback)
+                }
+            }
+        }
+    }
+
+    private fun runTakeMacro(
+        take: RoutineRef,
+        receivedAtNanos: Long? = null,
+        gamepad: Boolean = false,
+        delayMs: Long = 0,
+        description: String = "",
+        recordingChange: RecordingRoutineStart? = null,
+        confirmMapping: Boolean = false,
+        preparedPhone: (() -> TargetDelivery)? = null,
+        rideHighlightAtNanos: Long? = receivedAtNanos,
+        shutterInput: ShutterInput? = null,
+        keepAwakeForCountdown: Boolean = false,
+        wakeAtScheduledTime: Boolean = false,
+    ): String? {
+        if (findRoutine(take.id) == null) return "Choose a saved routine."
+        val settings = takeMacroSettings(take)
+        val cameraClient = routineDjiLink(settings.cameraTarget)
+        val instaTarget = settings.cameraTarget?.takeIf { settings.cameraEnabled && it.isInsta360Target() }
+        if (settings.cameraEnabled && profilePrefs.contains("take_${take.id}_x4_preset")) {
+            if (settings.x4Preset == null) return "Edit the invalid X4 shooting preset before running this routine."
+            if (instaTarget == null) return "Reassign the X4 camera for this shooting preset."
+        }
+        if (instaTarget != null && receivedAtNanos != null && receivedAtNanos <= insta360.readyAtNanos)
+            return "Camera connection changed. Trigger the routine again."
+        if (instaTarget != null && delayMs > 0) return "Run Insta360 routines directly or assign them to a button."
+        if (instaTarget != null && settings.condition == RoutineCondition.CAMERA_READY &&
+            insta360.key != instaTarget) return "Reconnect the assigned Insta360 X4."
+        if (settings.cameraEnabled && receivedAtNanos != null && cameraClient != null &&
+            receivedAtNanos <= cameraClient.controlLinkOpenedAtNanos)
+            return "Camera connection changed. Trigger the routine again."
+        val cameraSession = cameraClient?.session
+        val cameraOpenedAt = cameraClient?.controlLinkOpenedAtNanos
+        val phoneTarget = routinePhoneTarget(settings)
+        fun allowed() = when (settings.condition) {
+            RoutineCondition.ALWAYS -> true
+            RoutineCondition.CAMERA_READY -> if (instaTarget != null) insta360.key == instaTarget
+                else cameraSession?.hasFreshStatus == true &&
+                    cameraSession.camera?.power == 0 && !cameraSession.trafficSuspended
+            RoutineCondition.PLAYER_ACTIVE -> phoneTarget in mediaTargets()
+            RoutineCondition.RIDE_ACTIVE -> RideSessionService.state.value?.rideId != null
+        }
+        if (!allowed()) return "${routineName(take)} skipped · ${settings.condition.label} required."
+        if (!settings.hasActions) return "Add an action to this routine."
+        val mic = routineMic
+        val computerAddress = desktopAddress
+        val needsDesktop = settings.desktopAction != MediaMappingAction.UNASSIGNED
+        val needsPlayer = settings.usesSelectedPhonePlayer
+        val player = if (needsPlayer && preparedPhone == null) {
+            mediaOutput.routineTargetSession(phoneTarget)
+        } else null
+        val trigger = if (delayMs > 0) {
+            val profile = activeRemoteProfile.id
+            val needsRide = settings.rideHighlight || settings.condition == RoutineCondition.RIDE_ACTIVE
+            val ride = if (needsRide) {
+                RideSessionService.state.value?.rideId ?: return "Start a ride in Sessions before arming."
+            } else null
+            val needsCamera = settings.cameraEnabled || settings.condition == RoutineCondition.CAMERA_READY ||
+                recordingChange != null
+            fun unavailable(): String? = when {
+                !active || !cameraOwnership.bridgeActionsAllowed -> "The bridge is unavailable."
+                activeRemoteProfile.id != profile -> "The remote profile changed."
+                !allowed() -> "${settings.condition.label} required."
+                needsCamera && (cameraSession?.auth != DjiSession.Auth.AUTHORIZED ||
+                    !cameraSession.hasFreshStatus || cameraSession.trafficSuspended ||
+                    cameraClient?.controlLinkOpenedAtNanos != cameraOpenedAt) -> "${routineCameraLabel(settings.cameraTarget)} · unavailable."
+                ride != null && RideSessionService.state.value?.rideId != ride ->
+                    "The original ride is no longer active."
+                needsPlayer && phoneTarget == PHONE_PLAYER_REASSIGN -> "Reassign the routine’s phone media app."
+                needsPlayer && (player == null || player != mediaOutput.routineTargetSession(phoneTarget)) ->
+                    "The selected player session is unavailable."
+                needsDesktop && !desktop.readyForRoutine(computerAddress) -> "Connect the selected computer before arming."
+                settings.usesObs && settings.obsNeedsAssignment -> "Reassign the OBS connection in this routine."
+                settings.usesObs && (obsAddress == null || obsPermissionRequired) -> "OBS is unavailable."
+                settings.micPreset != RoutineMicPreset.NONE && micNeedsReassignment(settings, mic) ->
+                    "Reassign the USB microphone in this routine."
+                settings.micPreset != RoutineMicPreset.NONE &&
+                    (mic == null || mic !== routineMic || micUsb?.available(mic.device) != true) ->
+                    "Read your USB receiver in Devices before arming this routine."
+                else -> null
+            }
+            unavailable()?.let { return it }
+            TakeMacroRunner.Trigger(
+                SystemClock.elapsedRealtime() + delayMs, description, recordingChange,
+                requiresCamera = needsCamera,
+                requiresMicrophone = settings.micPreset != RoutineMicPreset.NONE,
+                cameraLink = if (cameraClient === dji) RoutineCameraLink.PRIMARY else RoutineCameraLink.SECONDARY,
+                requiresDesktop = needsDesktop,
+                rideId = ride,
+                unavailable = ::unavailable,
+            )
+        } else null
+        val cameraWrite = Any()
+        val camera = if (instaTarget != null) {
+            var dispatched = false
+            TakeMacroRunner.Step("Insta360 X4", settings.camera, cancel = {
+                if (dispatched) insta360.cancel()
+            }) { deadline, finish ->
+                val blocked = shutterInput?.takeIf { settings.cameraPhoto }?.let(::shutterBlock)
+                when {
+                    blocked != null -> finish(TargetDelivery.failed(blocked))
+                    insta360.busy -> finish(TargetDelivery.failed("The Insta360 X4 is busy."))
+                    else -> {
+                        dispatched = true
+                        val delivered: (TargetDelivery) -> Unit = {
+                            dispatched = false
+                            finish(it)
+                        }
+                        val preset = settings.x4Preset
+                        val mode = settings.shootingMode
+                        when {
+                            preset != null -> insta360.applyPreset(instaTarget, preset, deadline, delivered)
+                            mode != null -> insta360.selectMode(instaTarget, mode, deadline, delivered)
+                            else -> insta360.capture(instaTarget, settings.cameraPhoto, settings.recording, deadline, delivered)
+                        }
+                    }
+                }
+            }
+        } else if (settings.cameraEnabled) {
+            val send = when (settings.shootingMode) {
+                ShootingMode.PHOTO -> cameraSession?.let { session ->
+                    { complete: (TargetDelivery) -> Unit -> session.selectPhotoMode(complete) }
+                }
+                ShootingMode.VIDEO -> cameraSession?.let { session ->
+                    { complete: (TargetDelivery) -> Unit -> session.selectVideoMode(complete) }
+                }
+                null -> if (settings.cameraPhoto) cameraSession?.prepareRoutinePhoto()
+                    else cameraSession?.prepareRoutineRecording(settings.recording)
+            }
+            val shutterBlocked = shutterInput?.takeIf { settings.cameraPhoto }?.let(::shutterBlock)
+            TakeMacroRunner.Step("Camera", settings.camera, cancel = { cameraClient?.discardUnsentAction(cameraWrite) }) { deadlineMs, finish ->
+                if (shutterBlocked != null) {
+                    finish(TargetDelivery.failed(shutterBlocked))
+                } else if (cameraClient == null || send == null) {
+                    finish(TargetDelivery.failed(routineCameraLabel(settings.cameraTarget)))
+                } else {
+                    cameraClient.remoteAction(gamepad, limit = DjiCameraClient.WriteLimit(cameraWrite, deadlineMs)) {
+                        send { delivery ->
+                            cameraClient.discardUnsentAction(cameraWrite)
+                            finish(delivery)
+                        }
+                    }
+                }
+            }
+        } else null
+        val phone = if (settings.phoneAction != MediaMappingAction.UNASSIGNED) {
+            val send = if (phoneTarget == PHONE_PLAYER_REASSIGN) {
+                { TargetDelivery.failed("Reassign the routine’s phone media app.") }
+            } else preparedPhone ?: mediaOutput.prepareRoutineAction(phoneTarget, settings.phoneAction, player)
+            TakeMacroRunner.Step("Android media", settings.phone) { _, finish -> finish(send()) }
+        } else null
+        val computer = if (needsDesktop) {
+            val send = desktop.prepareRoutineAction(computerAddress, settings.desktopAction)
+            TakeMacroRunner.Step("Computer media", settings.desktop) { _, finish -> finish(send()) }
+        } else null
+        val obs = if (settings.obsRecording) {
+            TakeMacroRunner.Step("OBS", settings.obs, cancel = { obsOutput.cancel() }) { deadlineMs, finish ->
+                if (settings.obsNeedsAssignment) {
+                    finish(TargetDelivery.failed("Reassign the OBS connection in this routine."))
+                } else {
+                    sendObs(ObsAction.Recording(settings.recording), deadlineMs, complete = finish)
+                }
+            }
+        } else null
+        val ride = if (settings.rideHighlight) {
+            val marker = RideSessionService.prepare(SessionAction.ADD_HIGHLIGHT, rideHighlightAtNanos)
+            TakeMacroRunner.Step("Ride highlight", settings.ride, cancel = marker::cancel, send = marker::send)
+        } else null
+        val microphone = microphoneStep(settings, mic)
+        val tasker = if (settings.taskerEnabled) {
+            TakeMacroRunner.Step("Tasker", settings.tasker) { _, finish ->
+                finish(taskerOutput.send(settings.taskerTask))
+            }
+        } else null
+        val wake = if (settings.wakeEnabled) wakeStep(settings) else null
+        val phoneControl = settings.phoneControl?.let { command ->
+            TakeMacroRunner.Step(phoneControlLabel(settings), settings.phoneControlPolicy) { _, finish ->
+                val result = if (command == PhoneControl.OPEN_APP) {
+                    settings.shortcutApp?.let { cnctShortcuts.openApp(it, cnctMainActivityVisible) }
+                        ?: TargetDelivery.failed("Reassign the installed app for this shortcut.")
+                } else phoneControls.send(command)
+                if (!result.accepted && confirmMapping) vibrateMapping(false)
+                finish(result)
+            }
+        }
+        val steps = settings.order.mapNotNull { step ->
+            when (step) {
+                RoutineStepKind.CAMERA -> camera
+                RoutineStepKind.PHONE -> phone
+                RoutineStepKind.DESKTOP -> computer
+                RoutineStepKind.OBS -> obs
+                RoutineStepKind.RIDE -> ride
+                RoutineStepKind.MIC -> microphone
+                RoutineStepKind.TASKER -> tasker
+                RoutineStepKind.WAKE -> wake
+                RoutineStepKind.PHONE_CONTROL -> phoneControl
+            }
+        }
+        val started = takeMacros.start(routineName(take), steps, trigger) {
+            if (confirmMapping) playMappingSound()
+        }
+        if (!started) return "A routine is already running."
+        if (trigger != null) {
+            // A timed lease also covers a missed callback or a stalled step.
+            val wakeBudget = steps.sumOf { (it.policy.timeoutSeconds + 1) * 1_000L } + 5_000L
+            if (wakeAtScheduledTime) {
+                if (!routineAlarm.schedule(trigger.deadlineMs)) {
+                    takeMacros.cancel("Android alarm access is unavailable.")
+                    return "Allow Alarms & reminders or arm while awake."
+                }
+                armedRoutineWake = ArmedRoutineWake("OpenBridge:ScheduledRoutine", wakeBudget)
+            } else if (recordingChange != null) {
+                armedRoutineWake = ArmedRoutineWake("OpenBridge:CameraEventRoutine", wakeBudget)
+            } else if (keepAwakeForCountdown && delayMs in 1..60_000L) {
+                holdRoutineWakeLock("OpenBridge:RoutineCountdown", delayMs + wakeBudget)
+            }
+        }
+        scheduleBridgeTick()
+        gamepadMacro = gamepad
+        remoteFeedback = ""
+        return null
+    }
+
+    private fun wakeStep(settings: TakeMacroSettings): TakeMacroRunner.Step {
+        val canceled = AtomicBoolean()
+        val obsProbe = if (settings.waitForObs && !settings.obsNeedsAssignment) newObsOutput() else null
+        return TakeMacroRunner.Step("Wake computer", settings.wake, cancel = {
+            canceled.set(true)
+            obsProbe?.cancel()
+        }) send@{ deadline, finish ->
+            if (settings.waitForObs && settings.obsNeedsAssignment) {
+                finish(TargetDelivery.failed("Reassign the OBS connection in this routine."))
+                return@send
+            }
+            val target = settings.wakeTarget
+            if (target == null || obsPermissionRequired) {
+                finish(TargetDelivery.failed(if (target == null) "Configure the wake target in the routine."
+                    else "Allow Local network access in Devices → Outputs."))
+                return@send
+            }
+            val credentials = if (obsProbe != null) runCatching { obsSettings.credentials() }.getOrNull() else null
+            if (obsProbe != null && credentials == null) {
+                finish(TargetDelivery.failed("Configure the OBS connection before waiting for OBS."))
+                return@send
+            }
+            fun verifyObs() {
+                if (canceled.get()) return
+                val now = SystemClock.elapsedRealtime()
+                if (now >= deadline - 500) {
+                    finish(TargetDelivery(TargetDelivery.State.UNKNOWN, "Wake sent. OBS did not respond."))
+                    return
+                }
+                checkNotNull(obsProbe).execute(checkNotNull(credentials), ObsAction.Readiness,
+                    minOf(now + 1_500, deadline - 500)) { result ->
+                    when (result.state) {
+                        TargetDelivery.State.ACKNOWLEDGED -> finish(TargetDelivery(result.state, "Wake sent. OBS ready."))
+                        TargetDelivery.State.FAILED -> finish(TargetDelivery.failed("Wake sent. ${result.detail}"))
+                        else -> handler.postDelayed({ verifyObs() }, minOf(500L,
+                            (deadline - 500 - SystemClock.elapsedRealtime()).coerceAtLeast(0)))
+                    }
+                }
+            }
+            wakeWorker.execute {
+                if (canceled.get() || SystemClock.elapsedRealtime() >= deadline) return@execute
+                val sent = runCatching { target.send() }.isSuccess
+                handler.post {
+                    if (!canceled.get()) {
+                        when {
+                            !sent -> finish(TargetDelivery.failed("Couldn’t send the wake packet. Check Wi-Fi and Local network access."))
+                            obsProbe != null -> verifyObs()
+                            else -> finish(TargetDelivery(TargetDelivery.State.SENT, "Wake packet sent."))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun combinedDestination(input: ShutterInput): String {
+        val actions = combinedActions
+        return listOfNotNull(
+            if (actions.photo) {
+                val action = shutterBlock(input) ?: "Take photo"
+                "$action · ${activeCameraDestination()}"
+            } else null,
+            actions.android.takeUnless { it == MediaMappingAction.UNASSIGNED }?.let {
+                "${it.label()} · ${phonePlaybackDestination(it)}"
+            },
+            actions.desktop.takeUnless { it == MediaMappingAction.UNASSIGNED }?.let {
+                "${it.label()} · ${desktopPlaybackDestination()}"
+            },
+        ).joinToString("\n").ifBlank { "No action assigned" }
+    }
+
+    private fun dispatchCombined(cameraInputNanos: Long? = null, preparedPhone: (() -> TargetDelivery)? = null) {
+        val input = if (cameraInputNanos == null) "Sony" else "Casio"
+        val receivedAt = cameraInputNanos ?: sonyInputReceivedAt
+        combined.send(
+            combinedActions,
+            photo = { complete ->
+                val block = shutterBlock(if (cameraInputNanos == null) ShutterInput.SONY else ShutterInput.CASIO)
+                if (block != null) complete(TargetDelivery.failed(block))
+                else if (cameraInputNanos != null && cameraInputNanos <= dji.controlLinkOpenedAtNanos) {
+                    complete(TargetDelivery.failed("Camera connection changed. Hold CNCT again."))
+                } else {
+                    dji.remoteAction { dji.session.capturePhoto(complete) }
+                }
+            },
+            android = { action ->
+                if (cameraInputNanos == null) timedMedia(input, receivedAt, mediaTarget, action, confirm = false)
+                else {
+                    val delivery = preparedPhone?.invoke()
+                        ?: TargetDelivery.failed("The watch mapping changed. Press the watch again.")
+                    recordBleMediaTiming(input, "phone", receivedAt, action, delivery)
+                    delivery
+                }
+            },
+            desktop = { action -> timedDesktopMedia(input, receivedAt, action, confirm = false) },
+            onSuccess = ::playMappingSound,
+        )
+        remoteFeedback = ""
+        log(combinedFeedback.replace("\n", " | "))
+    }
+
+    internal var inputIdentificationActive = false
+        private set
+    private val identifiedInputs = ArrayDeque<String>()
+    internal sealed interface IdentifiedControl {
+        val label: String
+
+        data class Controller(val button: PadButton) : IdentifiedControl {
+            override val label get() = button.label
+        }
+
+        data class Grip(val key: SonyKey) : IdentifiedControl {
+            override val label get() = key.label()
+        }
+
+        data class Gadgetbridge(val gesture: GadgetbridgeGesture) : IdentifiedControl {
+            override val label get() = "Gadgetbridge ${gesture.label.lowercase()}"
+        }
+
+        enum class Watch(override val label: String) : IdentifiedControl {
+            SHORT_PRESS("Casio short press"), CNCT("Casio CNCT"), FIND("Casio FIND")
+        }
+    }
+
+    internal var identifiedControl: IdentifiedControl? = null
+        private set
+    internal var identifiedSonyAssignment: String? = null
+        private set
+    internal var identifiedSonyBank: RockerMode? = null
+        private set
+
+    private fun clearIdentifiedSonyRoute() {
+        identifiedSonyAssignment = null
+        identifiedSonyBank = null
+    }
+
+    private var identifiedInputCount = 0
+    internal val inputIdentificationFeedback get() = identifiedInputs.joinToString("\n")
+
+    private fun resetInputIdentificationResults() {
+        identifiedInputs.clear()
+        identifiedControl = null
+        clearIdentifiedSonyRoute()
+        identifiedInputCount = 0
+    }
+
+    internal fun startInputIdentification(): Boolean {
+        if (!prepareRemoteChange()) return false
+        inputIdentificationActive = true
+        refreshBridgeProfileNotification()
+        return true
+    }
+
+    internal fun stopInputIdentification() {
+        if (!inputIdentificationActive) return
+        inputIdentificationActive = false
+        rearmRemoteInput()
+        refreshBridgeProfileNotification()
+    }
+
+    private fun identifyInput(detail: String, control: IdentifiedControl? = null) {
+        val label = detail.filterNot(Char::isISOControl).take(160)
+        if (control != null) {
+            identifiedControl = control
+            clearIdentifiedSonyRoute()
+        }
+        identifiedInputs.addFirst("${++identifiedInputCount}. $label")
+        if (identifiedInputs.size > 6) identifiedInputs.removeLast()
+    }
+
+    internal var learningFeedback = ""; private set
+    private var learningRemote = false
+
+    internal fun startRemoteLearning(): Boolean {
+        if (inputIdentificationActive) {
+            remoteFeedback = "Finish Test a button before starting another dry run."
+            return false
+        }
+        if (!active || !remoteActionsArmed) return false
+        if (!prepareRemoteChange()) return false
+        learningRemote = true
+        learningFeedback = ""
+        coordinator.learnAssignment = { key, action, target ->
+            showLearnedInput("Sony · ${key.label()}", action, target)
+        }
+        return true
+    }
+
+    internal fun stopRemoteLearning() {
+        if (!learningRemote) return
+        learningRemote = false
+        coordinator.learnAssignment = null
+        rearmRemoteInput()
+    }
+
+    private fun activeCameraDestination(client: DjiCameraClient = dji): String {
+        val name = client.controlCameraName ?: client.savedCamera?.name ?: "DJI camera"
+        return when {
+            !client.hasOpenGatt -> "$name · Not connected"
+            !client.connected -> "$name · Connecting"
+            client.session.auth != DjiSession.Auth.AUTHORIZED -> "$name · Camera not authorized"
+            !client.session.hasFreshStatus || client.session.trafficSuspended -> "$name · Camera not ready"
+            else -> name
+        }
+    }
+
+    private fun showLearnedInput(input: String, action: String, target: String) {
+        learningFeedback = listOf(activeRemoteProfile.name, input, action, target, "Dry run")
+            .filter(String::isNotBlank).joinToString(" · ")
+    }
+
+    private fun prepareCasioPhoneActions(receivedAtNanos: Long) {
+        casioPhoneActions = null
+        if (receivedAtNanos <= casioAcceptAfter || inputIdentificationActive || learningRemote || controlInputsPaused) return
+        val actions = buildMap {
+            prepareCasioPhoneAction(casioCnctAction.command, cnctValue)?.let { put(WatchButton.LOWER_LEFT, it) }
+            prepareCasioPhoneAction(casioShortAction.command, casioShortRoutine?.id)?.let { put(WatchButton.LOWER_RIGHT, it) }
+            casioFindRoutine?.let { routine ->
+                prepareCasioPhoneAction(CnctCommand.SavedRoutine, routine.id)?.let { put(WatchButton.FIND_PHONE, it) }
+            }
+        }
+        if (actions.isNotEmpty()) casioPhoneActions = CasioPhoneActions(receivedAtNanos, actions)
+    }
+
+    private fun prepareCasioPhoneAction(command: CnctCommand?, value: String?): (() -> TargetDelivery)? {
+        if (command is CnctCommand.PhoneMedia) return mediaOutput.prepareWatchAction(mediaTarget, command.action)
+        if (command == CnctCommand.Combined) return combinedActions.android
+            .takeUnless { it == MediaMappingAction.UNASSIGNED }?.let { mediaOutput.prepareWatchAction(mediaTarget, it) }
+        val routine = when (command) {
+            is CnctCommand.Macro -> command.take.routine
+            CnctCommand.SavedRoutine -> findRoutine(value)
+            else -> null
+        } ?: return null
+        val settings = takeMacroSettings(routine)
+        if (settings.phoneAction == MediaMappingAction.UNASSIGNED) return null
+        return mediaOutput.prepareRoutineAction(routinePhoneTarget(settings), settings.phoneAction)
+    }
+
+    private fun isIndependentCasioRideHighlight(button: WatchButton): Boolean {
+        val command = when (button) {
+            WatchButton.LOWER_LEFT -> casioCnctAction.command
+            WatchButton.LOWER_RIGHT -> casioShortAction.command
+            else -> null
+        }
+        if (command is CnctCommand.Session) return true
+        val routine = when {
+            button == WatchButton.FIND_PHONE -> casioFindRoutine
+            command is CnctCommand.Macro -> command.take.routine
+            command == CnctCommand.SavedRoutine -> if (button == WatchButton.LOWER_LEFT) findRoutine(cnctValue) else casioShortRoutine
+            else -> null
+        } ?: return false
+        val settings = takeMacroSettings(routine)
+        return settings.condition in setOf(RoutineCondition.ALWAYS, RoutineCondition.RIDE_ACTIVE) &&
+            settings.rideHighlight && settings.order.none { it != RoutineStepKind.RIDE && settings.includes(it) }
+    }
+
+    private fun acceptCasioGesture(physical: WatchButton, receivedAtNanos: Long) {
+        val button = if (casioHoldsSwapped) when (physical) {
+            WatchButton.FIND_PHONE -> WatchButton.LOWER_LEFT
+            WatchButton.LOWER_LEFT -> WatchButton.FIND_PHONE
+            else -> physical
+        } else physical
+        val preparedPhone = casioPhoneActions?.takeIf { it.receivedAtNanos == receivedAtNanos }?.actions?.get(button)
+        casioPhoneActions = null
+        if (!active || !hasPermissions() || !cameraOwnership.bridgeActionsAllowed ||
+            !remoteActionsArmed || receivedAtNanos <= casioRideHighlightAcceptAfter
+        ) return
+        if (receivedAtNanos <= casioAcceptAfter && !isIndependentCasioRideHighlight(button)) return
+        if (button == WatchButton.LOWER_RIGHT) {
+            val scanToReadMs = (SystemClock.elapsedRealtimeNanos() - receivedAtNanos) / 1_000_000
+            log("Casio lower-right short press scan_to_read_ms=$scanToReadMs")
+        }
+        if (inputIdentificationActive) {
+            val gesture = when (physical) {
+                WatchButton.LOWER_LEFT -> IdentifiedControl.Watch.CNCT
+                WatchButton.FIND_PHONE -> IdentifiedControl.Watch.FIND
+                WatchButton.LOWER_RIGHT -> IdentifiedControl.Watch.SHORT_PRESS
+                else -> null
+            }
+            identifyInput(gesture?.label ?: "Casio watch · ${button.name}", gesture)
+            return
+        }
+        if (learningRemote) {
+            when (button) {
+                WatchButton.LOWER_LEFT -> {
+                    val assignment = casioCnctAction
+                    val target = casioCnctDestination ?: when (assignment.command) {
+                        is CnctCommand.Session -> "Ride session"
+                        else -> assignment.group?.label.orEmpty()
+                    }
+                    showLearnedInput("Casio · CNCT hold", assignment.label, target)
+                }
+                WatchButton.FIND_PHONE -> showLearnedInput("Casio · FIND hold", casioFindAction.label, casioFindDestination)
+                WatchButton.LOWER_RIGHT -> {
+                    val command = casioShortAction.command
+                    val target = casioShortDestination ?: when (command) {
+                        is CnctCommand.Session -> "Ride session"
+                        CnctCommand.SavedRoutine -> "Routine"
+                        else -> ""
+                    }
+                    val action = if (command == CnctCommand.Shutter || command is CnctCommand.Camera && command.action == MappingAction.CAPTURE_PHOTO)
+                        shutterBlock(ShutterInput.CASIO) ?: casioShortSummary else casioShortSummary
+                    showLearnedInput("Casio · Lower-right short press", action, target)
+                }
+                else -> Unit
+            }
+            return
+        }
+        casioReceipt++
+        when (button) {
+            WatchButton.LOWER_LEFT -> dispatchCasioCommand(if (casioHoldsSwapped) "Casio FIND hold" else "Casio CNCT hold",
+                casioCnctAction.command, cnctValue, receivedAtNanos, casioCnctCameraTarget, preparedPhone)
+            WatchButton.FIND_PHONE -> {
+                val routine = casioFindRoutine
+                if (routine != null) dispatchCasioCommand(if (casioHoldsSwapped) "Casio CNCT hold" else "Casio FIND hold",
+                    CnctCommand.SavedRoutine, routine.id, receivedAtNanos, null, preparedPhone)
+                else switchProfileFromCasio()
+            }
+            WatchButton.LOWER_RIGHT -> casioShortAction.command?.let { command ->
+                val input = "Casio lower-right short press"
+                dispatchCasioCommand(input, command, casioShortRoutine?.id, receivedAtNanos, casioShortCameraTarget, preparedPhone)
+            }
+            else -> Unit
+        }
+    }
+
+    private val mappingSoundPreferences by lazy { getSharedPreferences("interface", Context.MODE_PRIVATE) }
+    private val mappingBeepUri get() = Uri.parse("android.resource://$packageName/${R.raw.mapping_confirmation}")
+    private var mappingSoundPlayer: MediaPlayer? = null
+
+    private fun stopMappingSound() {
+        mappingSoundPlayer?.release()
+        mappingSoundPlayer = null
+    }
+
+    private fun vibrateMapping(accepted: Boolean) {
+        if (active && remoteActionsArmed && !inputIdentificationActive && !learningRemote &&
+            mappingSoundPreferences.getBoolean("mapping_vibration", false)) phoneControls.vibrate(accepted)
+    }
+
+    private fun confirmMappingDelivery(delivery: TargetDelivery) {
+        if (delivery.accepted) playMappingSound() else vibrateMapping(false)
+    }
+
+    private fun playMappingSound() {
+        if (!active || !remoteActionsArmed || inputIdentificationActive || learningRemote) return
+        vibrateMapping(true)
+        if (!mappingSoundPreferences.getBoolean(MAPPING_SOUND_ENABLED, false)) return
+        val audio = getSystemService(AudioManager::class.java)
+        if (audio.ringerMode != AudioManager.RINGER_MODE_NORMAL) return
+        stopMappingSound()
+        val sound = mappingSoundPreferences.getString(MAPPING_SOUND_URI, null)?.let(Uri::parse)
+        if (sound != null && sound == DEFAULT_MAPPING_SOUND_URI) {
+            if (RingtoneManager.getActualDefaultRingtoneUri(this, RingtoneManager.TYPE_NOTIFICATION) != null) {
+                startMappingSound(sound)
+            }
+            return
+        }
+        if (sound == null || !startMappingSound(sound)) startMappingSound(mappingBeepUri)
+    }
+
+    private fun startMappingSound(uri: Uri): Boolean {
+        fun playbackFailed() {
+            stopMappingSound()
+            if (uri != mappingBeepUri && uri != DEFAULT_MAPPING_SOUND_URI) startMappingSound(mappingBeepUri)
+            else Log.w("OpenBridgeFeedback", "Confirmation sound could not play")
+        }
+        return runCatching {
+            val player = MediaPlayer().also { mappingSoundPlayer = it }
+            player.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build())
+            player.setDataSource(this, uri)
+            player.setOnPreparedListener {
+                if (mappingSoundPlayer === player) {
+                    if (runCatching { player.start() }.isFailure) {
+                        playbackFailed()
+                    } else {
+                        Log.d("OpenBridgeFeedback", "Confirmation sound started")
+                        handler.postDelayed({
+                            if (mappingSoundPlayer === player) stopMappingSound()
+                        }, 2_000L)
+                    }
+                }
+            }
+            player.setOnCompletionListener {
+                if (mappingSoundPlayer === player) stopMappingSound()
+            }
+            player.setOnErrorListener { _, _, _ ->
+                if (mappingSoundPlayer === player) playbackFailed()
+                true
+            }
+            player.prepareAsync()
+        }.onFailure { stopMappingSound() }.isSuccess
+    }
+
+    private fun dispatchCasioCommand(
+        input: String, command: CnctCommand, value: String?, receivedAtNanos: Long, cameraTarget: String?,
+        preparedPhone: (() -> TargetDelivery)?,
+    ) {
+        lastButton = input
+        val sendPhone = preparedPhone ?: { TargetDelivery.failed("The watch mapping changed. Press the watch again.") }
+        val mapping = command.cameraMapping
+        casioFeedback = if (mapping != null && cameraTarget != null) {
+            dispatchPinnedCasioCamera(input, receivedAtNanos, cameraTarget, mapping,
+                modeAware = command == CnctCommand.Shutter)
+        } else when (command) {
+            CnctCommand.WatchReady -> "Watch ready · CNCT received"
+            CnctCommand.Shazam -> cnctShortcuts.launchShazam(cnctMainActivityVisible, ::playMappingSound)
+            is CnctCommand.Shortcut -> value?.let(command::normalize)?.let {
+                cnctShortcuts.run(command, it, cnctMainActivityVisible, receivedAtNanos, ::playMappingSound)
+            } ?: "Configure this CNCT shortcut in Remote."
+            is CnctCommand.PhoneMedia -> {
+                val delivery = sendPhone()
+                recordBleMediaTiming("Casio", "phone", receivedAtNanos, command.action, delivery)
+                confirmMappingDelivery(delivery)
+                delivery.detail
+            }
+            is CnctCommand.DesktopMedia -> timedDesktopMedia("Casio", receivedAtNanos, command.action).detail
+            is CnctCommand.Volume -> adjustCnctVolume(command)
+            CnctCommand.Shutter -> shutterBlock(ShutterInput.CASIO)
+                ?: casioCameraAction(input, receivedAtNanos, dispatch = coordinator::acceptCasioCapture)
+            is CnctCommand.Camera -> {
+                val block = if (command.action == MappingAction.CAPTURE_PHOTO) shutterBlock(ShutterInput.CASIO) else null
+                block ?: casioCameraAction(input, receivedAtNanos) { complete ->
+                    coordinator.dispatchCameraAction(command.action, input, complete)
+                }
+            }
+            is CnctCommand.Macro -> runTakeMacro(command.take.routine, receivedAtNanos, confirmMapping = true,
+                preparedPhone = sendPhone, shutterInput = ShutterInput.CASIO) ?: "${command.take.label} · CNCT received"
+            CnctCommand.SavedRoutine -> findRoutine(value)?.let { routine ->
+                runTakeMacro(routine, receivedAtNanos, confirmMapping = true, preparedPhone = sendPhone,
+                    shutterInput = ShutterInput.CASIO) ?: "${routineName(routine)} · Routine started"
+            } ?: "Choose a saved routine for this watch button."
+            is CnctCommand.Session -> {
+                casioFeedback = "Saving ride highlight…"
+                val revision = gamepadRevision
+                val receipt = casioReceipt
+                RideSessionService.dispatch(command.action, receivedAtNanos) { delivery ->
+                    if (gamepadRevision == revision && casioReceipt == receipt) casioFeedback = delivery.detail
+                    confirmMappingDelivery(delivery)
+                    log("$input · ${delivery.detail}")
+                }
+                return
+            }
+            CnctCommand.Combined -> {
+                dispatchCombined(receivedAtNanos, sendPhone)
+                combined.summary().ifEmpty { "Configure at least one Combined action in Remote." }
+            }
+        }
+        log("$lastButton · ${casioFeedback.replace("\n", " | ")}")
+    }
+
+    private fun casioCameraAction(
+        input: String, receivedAtNanos: Long, client: DjiCameraClient = dji, dispatch: ((TargetDelivery) -> Unit) -> Unit,
+    ): String {
+        if (receivedAtNanos <= client.controlLinkOpenedAtNanos) return "Camera connection changed. Press the watch again."
+        return casioCameraResult(input, { client.session.lastCommand }) { finish ->
+            client.remoteAction { dispatch(finish) }
+        }
+    }
+
+    private fun dispatchPinnedCasioCamera(
+        input: String, receivedAtNanos: Long, target: String, action: MappingAction, modeAware: Boolean,
+    ): String {
+        if (action == MappingAction.CAPTURE_PHOTO) shutterBlock(ShutterInput.CASIO)?.let { return it }
+        val status = gripCameraStatus(target, action, modeAware)
+        if (status.problem != null) return status.label
+        if (target.isInsta360Target()) {
+            return casioCameraResult(input, { "Waiting for Insta360 X4…" }) { finish ->
+                dispatchInsta360(target, gripExplicitCapture(action, modeAware), action.shootingMode(),
+                    receivedAtNanos, ShutterInput.CASIO, finish)
+            }
+        }
+        if (target.startsWith(SONY_CAMERA_PREFIX)) {
+            val capture = gripExplicitCapture(action, modeAware) ?: return "Choose an available Sony camera control."
+            if (receivedAtNanos <= sonyWifi.controlsReadyAtNanos) return "Sony camera connection changed. Press the watch again."
+            return casioCameraResult(input, { "Waiting for Sony camera…" }) { finish ->
+                sonyWifi.capture(target, capture, gamepad = false, finish)
+            }
+        }
+        val client = gamepadDjiLink(target) ?: return "Reconnect the assigned camera."
+        return casioCameraAction(input, receivedAtNanos, client) { finish ->
+            if (modeAware) client.session.shutterByMode(finish)
+            else coordinator.dispatchCameraAction(action, input, finish, client.session)
+        }
+    }
+
+    private fun casioCameraResult(input: String, pending: () -> String, dispatch: ((TargetDelivery) -> Unit) -> Unit): String {
+        val receipt = casioReceipt
+        val cutover = casioAcceptAfter
+        val revision = gamepadRevision
+        var result: String? = null
+        dispatch { delivery ->
+            result = delivery.detail
+            confirmMappingDelivery(delivery)
+            if (casioReceipt == receipt && casioAcceptAfter == cutover && gamepadRevision == revision)
+                casioFeedback = delivery.detail
+            log("$input · ${delivery.detail}")
+        }
+        return result ?: pending()
+    }
+
+    private fun adjustCnctVolume(command: CnctCommand.Volume): String {
+        val audio = getSystemService(AudioManager::class.java)
+        val stream = AudioManager.STREAM_MUSIC
+        if (audio.isVolumeFixed) return "Android has fixed media volume."
+        val adjustment = when (command) {
+            CnctCommand.Volume.UP -> AudioManager.ADJUST_RAISE
+            CnctCommand.Volume.DOWN -> AudioManager.ADJUST_LOWER
+            CnctCommand.Volume.MUTE_TOGGLE -> AudioManager.ADJUST_TOGGLE_MUTE
+        }
+        return try {
+            audio.adjustStreamVolume(stream, adjustment, 0)
+            playMappingSound()
+            if (audio.isStreamMute(stream)) "Media muted" else
+                "Media volume ${audio.getStreamVolume(stream)} of ${audio.getStreamMaxVolume(stream)}"
+        } catch (_: SecurityException) {
+            "Android blocked the media volume change."
+        }
+    }
+
+    private fun switchProfileFromCasio() {
+        val result = when (casioFindAction) {
+            CasioFindAction.NEXT_TARGET -> {
+                val target = remoteProfile.casioFindTarget()
+                selectRemoteProfile(target)
+                if (remoteProfile == target) playMappingSound()
+                if (remoteProfile == target) "Switched to ${target.label()}" else remoteFeedback
+            }
+            CasioFindAction.NEXT_PROFILE -> {
+                val target = namedProfiles.next
+                if (target == null) "Create another named profile first."
+                else {
+                    selectNamedRemoteProfile(target)
+                    if (activeRemoteProfile == target) playMappingSound()
+                    if (activeRemoteProfile == target) "Switched to ${target.name}" else remoteFeedback
+                }
+            }
+            CasioFindAction.ROUTINE, CasioFindAction.UNASSIGNED -> return
+        }
+        lastButton = if (casioHoldsSwapped) "Casio CNCT hold" else "Casio FIND hold"
+        casioFeedback = result
+        log("$lastButton · $result")
+    }
+
+    fun log(message: String) {
+        val redacted = message.replace(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}"),"[address redacted]")
+        val line = "${OffsetDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)} $redacted"
+        if (history.size >= 600) history.removeFirst()
+        history.addLast(line)
+        try {
+            if (logBytes + line.toByteArray().size < 8*1024*1024) { fileLog?.appendLine(line); fileLog?.flush(); logBytes += line.toByteArray().size+1 }
+            else if (fileLog != null) { fileLog?.appendLine("Log limit reached; start a new bridge session for a new file."); fileLog?.close(); fileLog = null }
+        } catch (_: java.io.IOException) { fileLog = null }
+    }
+    private fun startupLog(message: String) {
+        val line = "$message receipt_elapsed_ms=${SystemClock.elapsedRealtime()}"
+        Log.i("GripBridgeStartup",line); log(line)
+    }
+    override fun onBind(intent: Intent): IBinder {
+        startupLog("Bridge service lifecycle event=BIND active=$active startup_requested=false")
+        return binder
+    }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val receipt = BridgeStartup.captureServiceReceipt(intent?.action,
+            intent?.securityExtra(BridgeStartup.EXTRA_ACTIVATION_ORIGIN),startId,flags,active)
+        startupLog(receipt.line())
+        when(receipt.action) {
+            BridgeStartup.CommandAction.STOP -> if (active) stopBridge() else if (!galleryOnly) stopSelf(startId)
+            BridgeStartup.CommandAction.START -> if(!galleryOnly) BridgeStartup.startService(
+                active = active,
+                hasPermissions = ::hasPermissions,
+                bluetoothEnabled = { bluetoothEnabled },
+                promoteForeground = {
+                    promoteCameraForeground()
+                },
+                startBluetooth = {
+                    val savedSonyName = getSharedPreferences("interface", MODE_PRIVATE).getBoolean("sony_name", false)
+                    useSonyName = intent?.getBooleanExtra("sonyName", savedSonyName) ?: savedSonyName
+                    active = true
+                    sony.start(useSonyName)
+                    refreshGadgetbridgeInput()
+                    scheduleBridgeTick()
+                    updateBridgeControls()
+                    log("Bridge started; incoming Sony and outgoing DJI roles independent")
+                    casioWatchAddress?.let(casio::start)
+                    if ((remoteProfile.usesCamera || casioWatchAddress != null) && dji.autoConnectSaved && dji.savedCamera != null) {
+                        log("Reconnecting saved camera; no button commands will be replayed")
+                        safely { dji.connectSaved() }
+                    }
+                },
+                failed = { error ->
+                    log("Start failed (${error.javaClass.simpleName}): ${error.message}")
+                    stopBridge()
+                    BridgeControls.invalidateIdleNotification(this)
+                },
+            )
+            else -> if (!active) stopSelf(startId)
+        }
+        return START_NOT_STICKY
+    }
+    private fun promoteCameraForeground() {
+        BridgeControls.createChannel(this)
+        startForeground(1,bridgeNotification(),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+    }
+    internal fun bridgeNotification(
+        queuePercent: Int? = null,
+        resumeTicket: String? = null,
+        pauseTicket: String? = null,
+        reconnecting: Boolean = false,
+    ): Notification {
+        val open = PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this,1,Intent(this,BridgeService::class.java)
+            .setAction("STOP")
+            .putExtra(BridgeStartup.EXTRA_ACTIVATION_ORIGIN,"NOTIFICATION_ACTION"),PendingIntent.FLAG_IMMUTABLE)
+        val builder=Notification.Builder(this,BridgeControls.CHANNEL).setSmallIcon(R.drawable.ic_bridge)
+            .setContentTitle(when {
+                resumeTicket != null -> "Camera downloads paused"
+                reconnecting -> "Reconnecting camera downloads"
+                queuePercent != null -> "Downloading camera originals"
+                else -> getString(R.string.bridge_on)
+            })
+            .setContentText(when {
+                resumeTicket != null -> queuePercent?.let { "Total progress · $it%" } ?: "Resume checks the saved bytes before continuing."
+                reconnecting -> queuePercent?.let { "Total progress · $it% · Refreshing library" } ?: "Refreshing camera library."
+                queuePercent != null -> "Total progress · $queuePercent%"
+                inputIdentificationActive -> "Testing buttons · mapped actions paused"
+                else -> bridgeProfileSummary()
+            })
+            .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
+        if (queuePercent != null) builder.setProgress(100, queuePercent, false)
+        if (pauseTicket != null) {
+            val command = GalleryQueueNotificationCommand.PAUSE
+            builder.addAction(Notification.Action.Builder(null, command.label, command.pendingIntent(this, pauseTicket)).build())
+        } else if (resumeTicket != null) {
+            val command = GalleryQueueNotificationCommand.RESUME
+            builder.addAction(Notification.Action.Builder(null, command.label, command.pendingIntent(this, resumeTicket)).build())
+        }
+        return builder.addAction(Notification.Action.Builder(null,"Stop bridge",stop).build()).build()
+    }
+    private fun bridgeProfileSummary(): String {
+        val target = when (remoteProfile) {
+            RemoteProfile.CAMERA -> dji.savedCamera?.name
+            RemoteProfile.ANDROID_MEDIA -> mediaTarget?.let(::mediaTargetLabel)
+            RemoteProfile.DESKTOP_MEDIA -> desktopName ?: desktopTargetLabel.takeIf { desktopNeedsAssignment }
+            RemoteProfile.COMBINED -> null
+        }
+        return "${activeRemoteProfile.name} · ${remoteProfile.label()}" + (target?.let { " · $it" } ?: "")
+    }
+
+    internal fun showGalleryQueueProgress(percent: Int?, resumeTicket: String? = null, pauseTicket: String? = null, reconnecting: Boolean = false) {
+        if (galleryServiceActive) runCatching {
+            getSystemService(NotificationManager::class.java).notify(1, bridgeNotification(percent, resumeTicket, pauseTicket, reconnecting))
+        }
+    }
+    fun wakeSavedCamera() = bridgeCameraAction {
+        check(active) { "Start Bridge first" }
+        dji.wakeSavedCamera()
+        scheduleBridgeTick()
+    }
+    internal fun connectSecondaryCamera(address: String): String? {
+        if (!active || !cameraOwnership.bridgeActionsAllowed) return "Start the bridge and close camera tests first."
+        if (availableSecondaryCameras.none { it.address == address }) return "Choose a different saved camera."
+        if (secondaryCamera?.hasOpenGatt == true) return "Disconnect the second camera before choosing another."
+        val client = secondaryCamera ?: DjiCameraClient(this, getSharedPreferences("dji", Context.MODE_PRIVATE),
+            log = { log("Second camera · $it") },
+            changed = { observeRoutineCameraState(RoutineCameraLink.SECONDARY) },
+            onControlLinkOpened = { openedAt ->
+                cutOverRemoteInput(openedAt, keepCasioRideHighlights = true)
+                takeMacros.cameraConnectionChanged(RoutineCameraLink.SECONDARY)
+                scheduleBridgeTick()
+            },
+            onControlLinkClosed = {
+                cutOverRemoteInput(SystemClock.elapsedRealtimeNanos(), keepCasioRideHighlights = true)
+                takeMacros.cameraConnectionChanged(RoutineCameraLink.SECONDARY)
+            },
+            selectAuthorizedCamera = false).also { secondaryCamera = it }
+        return try {
+            client.connectRemembered(address)
+            null
+        } catch (_: SecurityException) {
+            "Allow Bluetooth access to connect the second camera."
+        } catch (error: IllegalStateException) {
+            error.message ?: "Couldn’t connect the second camera."
+        }
+    }
+
+    internal fun disconnectSecondaryCamera(): String? {
+        val client = secondaryCamera ?: return null
+        if (client.session.auth == DjiSession.Auth.AUTHORIZED && !cameraEvidence(client).idle)
+            return "Stop recording or wait for the second camera to report idle."
+        return try {
+            client.disconnect()
+            null
+        } catch (_: RuntimeException) {
+            "Couldn’t disconnect the second camera."
+        }
+    }
+
+    internal fun switchToRememberedCamera(address: String): String? =
+        chooseCamera(address) { dji.connectRemembered(address) }
+
+    private fun chooseCamera(address: String?, connect: () -> Unit): String? {
+        if (address != null && secondaryCamera?.controlCamera?.address == address)
+            return "Disconnect this camera from the second link before selecting it here."
+        if (!cameraOwnership.bridgeActionsAllowed) return "Close the current camera test before switching."
+        if (!active) return "Start the bridge to choose a camera."
+        if (dji.waking || takeMacros.executing) return "Wait for the camera operation or routine to finish."
+        if (dji.hasOpenGatt && !cameraEvidence().idle) return "Wait for the current camera to report that it is idle."
+        return try {
+            connect()
+            null
+        } catch (error: IllegalStateException) {
+            error.message ?: "Couldn’t connect to the saved camera."
+        } catch (_: SecurityException) {
+            "Allow Bluetooth access to reconnect the saved camera."
+        }
+    }
+
+    fun reconnectSavedCamera() = safely {
+        check(active) { "Start Bridge first" }
+        check(cameraOwnership.owner in setOf(CameraSessionOwnership.Owner.BRIDGE,CameraSessionOwnership.Owner.RESTORING_BRIDGE)) { "Close camera gallery before reconnecting bridge controls" }
+        if (restoringGalleryLease != null) restoreDeadline = SystemClock.elapsedRealtime()+30000
+        dji.connectSaved()
+    }
+    fun forgetSavedCamera() = bridgeCameraAction { dji.forgetSavedCamera() }
+    fun stopScan() = safely { dji.stopScan() }
+    fun scan() = bridgeCameraAction { check(active) { "Start Bridge first" }; dji.scan() }
+    internal fun connect(index: Int, forcePair: Boolean): String? =
+        chooseCamera(dji.cameras.getOrNull(index)?.device?.address) { dji.connect(index, forcePair) }
+    fun disconnectDji() = bridgeCameraAction { rearmRemoteInput(); dji.disconnect() }
+    internal fun refreshSonyReconnect() = safely {
+        check(active && remoteActionsArmed) { "Start the bridge and finish pairing first." }
+        sony.refreshReconnectAdvertisement()
+    }
+    fun pairSony() = safely {
+        sony.allowNextRemote()
+        sonyPairingCompletion.begin()
+        rearmRemoteInput()
+        coordinator.beginSonyPairing()
+        scheduleBridgeTick()
+    }
+    fun restoreName() = safely { check(!active) { "Stop Bridge before restoring the Bluetooth name" }; sony.restoreName() }
+    fun startRecording() = bridgeCameraAction { dji.session.record(true) }
+    fun stopRecording() = bridgeCameraAction { dji.session.record(false) }
+    fun resync() = bridgeCameraAction { dji.session.requestStatus() }
+    fun queryFirmware() = bridgeCameraAction { dji.session.queryFirmware() }
+    fun sleepCamera() = bridgeCameraAction { dji.session.sleepCamera() }
+    fun nextMode() = bridgeCameraAction { dji.session.nextMode() }
+    fun selectPhotoMode() = bridgeCameraAction { dji.session.selectPhotoMode() }
+    fun selectVideoMode() = bridgeCameraAction { dji.session.selectVideoMode() }
+    fun captureInCurrentMode() = bridgeCameraAction { dji.session.shutterByMode() }
+    fun capturePhoto() = bridgeCameraAction { dji.session.capturePhoto() }
+    private fun safely(block: () -> Unit) { try { block() } catch(e: SecurityException) { log("Bluetooth permission lost: ${e.message}"); stopBridge() } catch(e: Exception) { log(e.message ?: "Operation failed") } }
+    fun stopBridge() {
+        desktopResumeTarget = null
+        takeMacros.cancel("Bridge stopped.")
+        releaseRoutineWakeLock()
+        stopInputIdentification()
+        stopRemoteLearning()
+        sonyWifi.cancelCapture()
+        insta360.cancel()
+        active = false
+        gadgetbridgeInput.stop()
+        gadgetbridgeFeedback = ""
+        lastGadgetbridgeGesture = null
+        stopMappingSound()
+        resetCasioProfileActions()
+        markGamepadCutover()
+        if (obsAddress != null) {
+            obsOutput.cancel()
+            obsStatusOutput.cancel()
+        }
+        obsFeedback = ""
+        combined.clear()
+        desktop.stop()
+        if (casioWatchAddress != null) casio.stop()
+        handler.removeCallbacks(tick)
+        galleryCheck = null
+        galleryController?.stop(); zoomController?.stop(); galleryInput.reset()
+        cameraOwnership.stop(); restoringGalleryLease = null
+        try { secondaryCamera?.disconnect() } catch (_: SecurityException) { log("Permission revoked; Android will release second DJI link") }
+        try { dji.disconnect() } catch (_: SecurityException) { log("Permission revoked; Android will release DJI link") }
+        try { sony.stop() } catch (_: SecurityException) { log("Permission revoked; Bluetooth name restoration may need permission and retry") }
+        decoder.reset(); coordinator.resetInput(); remoteFeedback = ""
+        sonyConnected = false; sonyBonded = false; sonyState = "Stopped"
+        stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+        updateBridgeControls()
+    }
+
+    private fun updateBridgeControls() = BridgeControls.update(this, active, galleryOnly)
+
+    private fun scheduleBridgeTick(delayMs: Long = 0L) {
+        handler.removeCallbacks(tick)
+        if (active) handler.postDelayed(tick, delayMs)
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (galleryServiceActive) safely {
+                if (!hasPermissions()) { log("Nearby devices permission revoked; bridge stopped"); stopBridge() }
+                else {
+                    if (active || galleryCheck != null) dji.tick()
+                    if (active) secondaryCamera?.tick()
+                    if (active && !remoteActionsArmed) finishSonyPairingWhenReady()
+                    if (active && remoteUsesAndroid && cameraOwnership.bridgeActionsAllowed) refreshMediaAccess()
+                    if (active && cameraOwnership.bridgeActionsAllowed) takeMacros.tick()
+                    galleryCheck?.let { check ->
+                        val outcome = GalleryPreflight.evaluate(cameraEvidence(),dji.session.profile?.id,dji.hasOpenGatt,
+                            SystemClock.elapsedRealtime(),check.deadline)
+                        if(outcome!=GalleryPreflight.Outcome.WAITING) {
+                            galleryCheck=null
+                            if(cameraOwnership.isCurrent(check.lease))check.resolved(outcome)
+                        }
+                    }
+                    restoringGalleryLease?.let { lease ->
+                        if (cameraOwnership.restored(lease,cameraEvidence())) {
+                            restoringGalleryLease = null; galleryInput.finishPause(); rearmRemoteInput(); decoder.reset()
+                            log("Fresh authorized camera status restored bridge control; no input replayed")
+                            galleryController?.restored()
+                        } else if (restoreDeadline != 0L && SystemClock.elapsedRealtime() >= restoreDeadline) {
+                            restoreDeadline = 0L
+                            cameraOwnership.restorationFailed(lease,"Bridge reconnection timed out. Power on the camera, leave playback, then select Reconnect camera.")
+                            log("Gallery closed; bridge reconnection timed out. Reconnect camera to retry.")
+                            galleryController?.restorationFailed()
+                        }
+                    }
+                }
+            }
+            if (active) {
+                val hasTimedWork = dji.hasOpenGatt || dji.waking || secondaryCamera?.hasOpenGatt == true ||
+                    !remoteActionsArmed || takeMacros.armed || takeMacros.executing ||
+                    galleryCheck != null || restoringGalleryLease != null
+                scheduleBridgeTick(if (hasTimedWork) 250L else 1_000L)
+            }
+        }
+    }
+    private fun finishSonyPairingWhenReady() {
+        val linkReady = sonyBonded && sony.pairingLinkReady
+        val savedBondReady = !sonyConnected && sonyPairingCompletion.bondConfirmed && sony.savedPeerBonded
+        if (!sonyPairingCompletion.ready(linkReady, savedBondReady, SystemClock.elapsedRealtime())) return
+        rearmRemoteInput()
+        coordinator.finishSonyPairing()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun Intent.securityExtra(name: String): Any? = try { extras?.get(name) } catch (_: BadParcelableException) { null }
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val receiptElapsedMs = SystemClock.elapsedRealtime()
+            safely {
+                if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
+                    val device = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE,BluetoothDevice::class.java)
+                        else @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    val observation = SonySecurityDiagnostics.captureBond(receiptElapsedMs,
+                        intent.securityExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE),intent.securityExtra(BluetoothDevice.EXTRA_BOND_STATE))
+                    if (device != null) {
+                        val bondState = observation.current
+                        val address = casioWatchAddress
+                        if (active && address != null && device.address == address && bondState != null) {
+                            if (bondState != BluetoothDevice.BOND_BONDED) {
+                                resetCasioProfileActions()
+                            }
+                            casio.onBondChanged(address, bondState)
+                        }
+                        sony.onBondChanged(device,observation)
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= 36 && intent.action == BluetoothDevice.ACTION_ENCRYPTION_CHANGE) {
+                    val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE,BluetoothDevice::class.java)
+                    val observation = SonySecurityDiagnostics.captureEncryption(receiptElapsedMs,
+                        intent.securityExtra(BluetoothDevice.EXTRA_TRANSPORT),intent.securityExtra(BluetoothDevice.EXTRA_ENCRYPTION_STATUS),
+                        intent.securityExtra(BluetoothDevice.EXTRA_ENCRYPTION_ENABLED),intent.securityExtra(BluetoothDevice.EXTRA_KEY_SIZE),
+                        intent.securityExtra(BluetoothDevice.EXTRA_ENCRYPTION_ALGORITHM))
+                    if (device != null) sony.onEncryptionChanged(device,observation)
+                }
+                if (Build.VERSION.SDK_INT >= 36 &&
+                    Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1 &&
+                    intent.action == BluetoothDevice.ACTION_KEY_MISSING) {
+                    val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    if (device != null) sony.onKeyMissing(device, receiptElapsedMs,
+                        intent.securityExtra(BluetoothDevice.EXTRA_BOND_LOSS_REASON))
+                }
+                if (intent.action == BluetoothDevice.ACTION_PAIRING_REQUEST) {
+                    val device = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE,BluetoothDevice::class.java)
+                        else @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    val pairingContext = if (Build.VERSION.SDK_INT >= 37) intent.securityExtra(BluetoothDevice.EXTRA_PAIRING_CONTEXT) else null
+                    val observation = SonySecurityDiagnostics.capturePairing(receiptElapsedMs,
+                        intent.securityExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT),pairingContext)
+                    if (device != null) sony.onPairingRequest(device,observation)
+                }
+                if (intent.action == BluetoothDevice.ACTION_ACL_DISCONNECTED &&
+                    intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT,BluetoothDevice.TRANSPORT_LE) == BluetoothDevice.TRANSPORT_LE) {
+                    val device = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE,BluetoothDevice::class.java)
+                        else @Suppress("DEPRECATION") intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    if (device != null) sony.onAclDisconnected(device,receiptElapsedMs)
+                }
+                if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                    val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE,-1)
+                    if (state == BluetoothAdapter.STATE_TURNING_OFF && galleryServiceActive) {
+                        log("Bluetooth turning off: both links cleared; enable and Start Bridge to reconnect")
+                        stopBridge()
+                    } else if (state == BluetoothAdapter.STATE_ON && sony.hasNameJournal() && !active) sony.restoreName()
+                    if (state == BluetoothAdapter.STATE_ON || state == BluetoothAdapter.STATE_OFF) {
+                        BridgeControls.showIdleNotification(this@BridgeService)
+                    }
+                }
+            }
+        }
+    }
+    override fun onDestroy() {
+        startupLog("Bridge service lifecycle event=DESTROY active=$active startup_requested=false")
+        RideSessionService.state.removeObserver(routineRideObserver)
+        micWorker.shutdownNow()
+        wakeWorker.shutdownNow()
+        handler.removeCallbacksAndMessages(null)
+        cameraderieRelease?.close()
+        cameraderieRelease = null
+        try { unregisterReceiver(receiver) } catch (_: IllegalArgumentException) {}
+        unregisterReceiver(microphoneDetach)
+        sonyWifi.close()
+        insta360.close()
+        stopBridge()
+        routineAlarm.close()
+        fileLog?.close(); fileLog = null
+        super.onDestroy()
+    }
+}

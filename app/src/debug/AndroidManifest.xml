@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <!-- Legacy screens are kept for instrumentation until library migration is verified. -->
+        <activity android:name="com.journeyapps.barcodescanner.CaptureActivity" android:screenOrientation="portrait" tools:replace="android:screenOrientation" android:exported="false" />
+        <activity android:name=".sony.SonyQrCaptureActivity" android:screenOrientation="portrait" android:exported="false" />
+        <!-- Geometry changes must keep the active Sony transfer and folder picker owner alive. -->
+        <activity android:name=".sony.SonyGalleryActivity" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" android:exported="false" />
+        <activity android:name=".gallery.media.DocumentImportActivity" android:exported="false" />
+        <activity android:name=".gallery.media.history.ImportedImagesActivity" android:exported="false" />
+        <activity android:name=".gallery.media.edit.VideoEditorActivity" android:exported="false" />
+        <activity android:name=".gallery.media.GalleryMediaActivity" android:exported="false" />
+        <service android:name=".sony.SonyGalleryKeepAliveService" android:exported="false" android:foregroundServiceType="connectedDevice" />
+    </application>
+</manifest>

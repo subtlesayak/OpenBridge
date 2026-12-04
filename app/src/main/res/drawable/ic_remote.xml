@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- OpenGrip artwork drawn from geometric paths. -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M10,3 H14 Q17,3 17,6 V18 Q17,21 14,21 H10 Q7,21 7,18 V6 Q7,3 10,3 Z M10,8 H14 M12,6 V10 M10,15 H10.5 M13.5,15 H14 M11.75,18 H12.25"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.7"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

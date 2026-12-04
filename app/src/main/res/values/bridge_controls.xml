@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">OpenBridge</string>
+    <string name="media_control_label">OpenBridge media control</string>
+    <string name="main_page_selector">Page · %1$s</string>
+    <string name="bridge_tile_label">OpenBridge bridge</string>
+    <string name="bridge_start">Start bridge</string>
+    <string name="bridge_on">Bridge on</string>
+    <string name="bridge_off">Bridge off</string>
+    <string name="bridge_off_hint">Start the bridge to connect your devices.</string>
+    <string name="bridge_setup">Set up bridge</string>
+    <string name="bridge_setup_hint">Enable Bluetooth and allow Nearby devices access in OpenBridge.</string>
+    <string name="bridge_gallery_active">Camera gallery active</string>
+</resources>
