@@ -80,6 +80,66 @@ class CameraProfilesTest {
         assertEquals(0x11, rig.sent.last().id)
     }
 
+    @Test fun action4SharedRoutineUsesItsExtendedWireIdentity() {
+        verifySharedCameraRoutine(0xFF330000L, hexBytes("00 00 33 FF"), video = 1, photo = 5)
+    }
+
+    @Test fun action5ProSharedRoutineUsesItsOwnWireIdentity() {
+        verifySharedCameraRoutine(0xFF44L, hexBytes("44 FF 00 00"), video = 1, photo = 5)
+    }
+
+    @Test fun osmo360SharedRoutineRequiresPanoramicVideoAndPhotoModes() {
+        verifySharedCameraRoutine(0xFF66L, hexBytes("66 FF 00 00"), video = 0x38, photo = 0x3F)
+    }
+
+    private fun verifySharedCameraRoutine(wireId: Long, identity: ByteArray, video: Int, photo: Int) {
+        val rig = Rig(wireId)
+        val results = mutableListOf<TargetDelivery.State>()
+        val deliver: (TargetDelivery) -> Unit = { results += it.state }
+        rig.status(video)
+        val beforePhoto = rig.sent.size
+        rig.session.prepareRoutinePhoto()(deliver)
+        assertEquals(listOf(TargetDelivery.State.FAILED), results)
+        assertEquals(beforePhoto, rig.sent.size)
+
+        for (start in listOf(true, false)) {
+            val beforeRecording = rig.sent.size
+            val beforeResult = results.size
+            rig.session.prepareRoutineRecording(start)(deliver)
+            assertEquals(beforeRecording + 1, rig.sent.size)
+            val command = rig.sent.last()
+            assertEquals(3, command.id)
+            assertArrayEquals(identity, command.payload.copyOfRange(0, 4))
+            assertEquals(if (start) 0 else 1, command.payload[4].toInt())
+
+            rig.ack(command.sequence + 1, command.id)
+            rig.status(video, if (start) 3 else 1)
+            assertEquals(beforeResult, results.size)
+            rig.ack(command.sequence, command.id)
+            assertEquals(beforeResult + 1, results.size)
+            assertEquals(TargetDelivery.State.ACKNOWLEDGED, results.last())
+        }
+
+        rig.status(photo)
+        val stalePhoto = rig.session.prepareRoutinePhoto()
+        rig.session.disconnect()
+        rig.authorize(wireId)
+        rig.status(photo)
+        val afterReconnect = rig.sent.size
+        stalePhoto(deliver)
+        assertEquals(afterReconnect, rig.sent.size)
+        assertEquals(TargetDelivery.State.FAILED, results.last())
+
+        rig.session.prepareRoutinePhoto()(deliver)
+        assertEquals(afterReconnect + 1, rig.sent.size)
+        val picture = rig.sent.last()
+        assertEquals(0x11, picture.id)
+        assertEquals(0, picture.set)
+        assertArrayEquals(hexBytes("01 01 00 00"), picture.payload)
+        rig.ack(picture.sequence, picture.id, set = 0)
+        assertEquals(TargetDelivery.State.ACKNOWLEDGED, results.last())
+    }
+
     private class Rig(model: Long) {
         val sent = mutableListOf<DjiProtocol.Frame>()
         val session = DjiSession(123, ByteArray(6), { 100L }, { bytes, done ->
@@ -87,7 +147,9 @@ class CameraProfilesTest {
             done(true)
         }, {}, {})
 
-        init {
+        init { authorize(model) }
+
+        fun authorize(model: Long) {
             session.begin(false, 1234)
             session.receive(DjiProtocol.Frame(2, 40, 0, 0x19, DjiProtocol.connection(model, ByteArray(6), 2, 0)))
         }
@@ -99,8 +161,8 @@ class CameraProfilesTest {
             session.receive(DjiProtocol.Frame(0, 42, 0x1D, 2, payload))
         }
 
-        fun ack(sequence: Int, id: Int) {
-            session.receive(DjiProtocol.Frame(0x20, sequence, 0x1D, id, byteArrayOf(0)))
+        fun ack(sequence: Int, id: Int, set: Int = 0x1D) {
+            session.receive(DjiProtocol.Frame(0x20, sequence, set, id, byteArrayOf(0)))
         }
     }
 }

@@ -24,6 +24,7 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
     val pairing get() = attempt?.pairingReady != null
     val connected get() = attempt?.connected == true
     val connecting get() = attempt != null && !pairing && !connected
+    val keepsManualRoutines get() = attempt?.keepForManualRoutines == true
     var status = "Desktop disconnected"
         private set
 
@@ -38,7 +39,7 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
             .sortedBy { it.name }
     }
 
-    fun connect(address: String) {
+    fun connect(address: String, keepForManualRoutines: Boolean) {
         stop()
         val computer = catchPermission(null) { bondedComputers().firstOrNull { it.address == address } }
         if (computer == null) {
@@ -46,7 +47,7 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
             return
         }
 
-        open(Connection(computer), 20_000)
+        open(Connection(computer, keepForManualRoutines = keepForManualRoutines), 20_000)
     }
 
     fun pair(onReady: () -> Unit) {
@@ -131,6 +132,7 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
     private inner class Connection(
         val host: BluetoothDevice?,
         val pairingReady: (() -> Unit)? = null,
+        val keepForManualRoutines: Boolean = false,
     ) : BluetoothProfile.ServiceListener {
         var proxy: BluetoothHidDevice? = null
         var registrationRequested = false

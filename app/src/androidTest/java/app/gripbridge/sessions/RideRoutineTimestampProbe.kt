@@ -128,6 +128,15 @@ class RideRoutineTimestampProbe {
             waitFor(timeoutMillis = 12_000) {
                 RideSessionService.state.value?.let { it.gaps == 1 && it.message.startsWith("GPS gap") } == true
             }
+            val gapPressNanos = SystemClock.elapsedRealtimeNanos()
+            val gapPressWallTime = System.currentTimeMillis()
+            SystemClock.sleep(800)
+            runner.runOnMainSync {
+                watchGesture.invoke(bridge, WatchButton.LOWER_RIGHT, gapPressNanos)
+            }
+            waitFor {
+                RideSessionService.state.value?.let { it.markers == 4 && it.fixes == 1 && it.gaps == 1 } == true
+            }
             sendGpsFix(location, latitude = 1.001, speed = 5f, altitude = 8.0)
             waitFor { RideSessionService.state.value?.let { it.fixes == 2 && it.gaps == 1 } == true }
             check(!power.isInteractive)
@@ -153,7 +162,7 @@ class RideRoutineTimestampProbe {
             check(track.fixes.map { it.longitude } == listOf(2.0, 2.0))
             check(track.fixes.map { it.speed } == listOf(4f, 5f))
             check(track.fixes.map { it.elevation } == listOf(7.0, 8.0))
-            check(track.markers.size == 3)
+            check(track.markers.size == 4)
             check(track.markers[0] in (pressWallTime - 200)..(pressWallTime + 200)) {
                 "Saved marker did not use the original controller input time."
             }
@@ -162,6 +171,11 @@ class RideRoutineTimestampProbe {
                     "Saved watch marker did not keep its timestamp across the target link change."
                 }
             }
+            val gapHighlight = track.markers.last()
+            check(gapHighlight in (gapPressWallTime - 200)..(gapPressWallTime + 200)) {
+                "The highlight saved during the GPS gap lost its watch input time."
+            }
+            check(gapHighlight > track.fixes.first().time && gapHighlight < track.fixes.last().time)
             verifyExports(track)
 
             waitFor { activity.hasWindowFocus() }

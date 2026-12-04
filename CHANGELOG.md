@@ -1,5 +1,15 @@
 # Changelog
 
+## Code130 input and routine reliability preview · 2026-12-04
+
+- Test a button shows each routine action and its destination. Clickers that Android reports as non-alphabetic keyboards can map Enter and Space separately.
+- Casio hands-free actions require the armed physical gesture. Profile exports retain private shortcut types and prompt for local reassignment of phone numbers and websites.
+- The X4 returns from Timelapse to Normal Video with confirmation. Sony Wi-Fi and X4 camera routines can use countdowns and clock schedules. A USB receiver disconnect during readback leaves the write unconfirmed.
+- Clock-time routines use the next occurrence of the selected local time. Queued app shortcuts are canceled when their mapping changes.
+- Ride exports retain the original highlight timestamp through GPS gaps. The GPX creator and track name use OpenBridge.
+
+The release is an Android preview. The new build has emulator and automated verification. Galaxy and peripheral acceptance for these changes is pending.
+
 ## Code130 connected devices preview · 2026-12-04
 
 - The main device lists show connected hardware. Use setup to reconnect saved devices.

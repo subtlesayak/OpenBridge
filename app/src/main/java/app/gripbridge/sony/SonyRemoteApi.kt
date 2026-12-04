@@ -2,6 +2,7 @@ package app.gripbridge.sony
 
 import app.gripbridge.core.TargetDelivery
 import app.gripbridge.core.PadAction
+import app.gripbridge.core.TakeMacroSettings
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import okhttp3.MediaType.Companion.toMediaType
@@ -17,6 +18,13 @@ internal enum class SonyCapture(val method: String, val label: String) {
     PHOTO("actTakePicture", "Photo shutter"),
     START("startMovieRec", "Start recording"),
     STOP("stopMovieRec", "Stop recording"),
+}
+
+internal fun TakeMacroSettings.sonyCapture(): SonyCapture? = when {
+    !cameraEnabled || shootingMode != null || x4Preset != null -> null
+    cameraPhoto -> SonyCapture.PHOTO
+    recording -> SonyCapture.START
+    else -> SonyCapture.STOP
 }
 
 internal object SonyRemoteApi {

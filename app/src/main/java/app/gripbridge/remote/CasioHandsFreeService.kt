@@ -39,6 +39,7 @@ import androidx.core.content.ContextCompat
 import app.gripbridge.MainActivity
 import app.gripbridge.R
 import app.gripbridge.core.CnctCommand.Shortcut
+import org.avmedia.gshockapi.io.IO.WatchButton
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -47,12 +48,14 @@ import java.util.Locale
 /** The arm is live in memory only. A Casio event never starts a service or grants permission. */
 @SuppressLint("MissingPermission")
 internal class CasioHandsFreeService : Service() {
-    private data class Arm(val action: Shortcut, val value: String, val voiceLimitMillis: Int)
+    private data class Arm(val gesture: WatchButton, val action: Shortcut, val value: String, val voiceLimitMillis: Int) {
+        val gestureLabel get() = if (gesture == WatchButton.FIND_PHONE) "FIND" else "CNCT"
+    }
     private data class VoiceNote(val uri: Uri, val file: ParcelFileDescriptor, val recorder: MediaRecorder)
     private val handler = Handler(Looper.getMainLooper())
     private val notifications get() = getSystemService(NotificationManager::class.java)
     private var arm: Arm? = null
-    private var armedAtNanos = 0L
+    private var lastGestureAtNanos = 0L
     private var expiresAt = 0L
     private var voice: VoiceNote? = null
     private val voiceTimeout = Runnable { finishVoice(atLimit = true) }
@@ -95,8 +98,8 @@ internal class CasioHandsFreeService : Service() {
             arm = requested
             status = "Armed · ${requested.action.label}"
             startForeground(NOTIFICATION, notification(), type)
-            armedAtNanos = SystemClock.elapsedRealtimeNanos()
-            expiresAt = armedAtNanos / 1_000_000L + ARM_MS
+            lastGestureAtNanos = SystemClock.elapsedRealtimeNanos()
+            expiresAt = lastGestureAtNanos / 1_000_000L + ARM_MS
             active = this
             handler.postDelayed({ end("Casio hands-free arm expired.") }, ARM_MS)
         } catch (_: RuntimeException) {
@@ -112,9 +115,10 @@ internal class CasioHandsFreeService : Service() {
             end(expired)
             return expired
         }
-        if (receivedAtNanos <= armedAtNanos || receivedAtNanos > SystemClock.elapsedRealtimeNanos()) {
-            return "Hold CNCT again after arming."
+        if (receivedAtNanos <= lastGestureAtNanos || receivedAtNanos > SystemClock.elapsedRealtimeNanos()) {
+            return "Hold ${request.gestureLabel} again."
         }
+        lastGestureAtNanos = receivedAtNanos
         return when (request.action) {
             Shortcut.VOICE_NOTE -> if (voice == null) startVoice(onSuccess) else finishVoice(onSuccess = onSuccess)
             Shortcut.CALL_CONTACT, Shortcut.SOS_TEXT -> {
@@ -218,7 +222,8 @@ internal class CasioHandsFreeService : Service() {
     }
 
     private fun startVoice(onSuccess: () -> Unit): String {
-        val voiceLimit = checkNotNull(arm).voiceLimitMillis
+        val request = checkNotNull(arm)
+        val voiceLimit = request.voiceLimitMillis
         var uri: Uri? = null
         var file: ParcelFileDescriptor? = null
         var recorder: MediaRecorder? = null
@@ -251,7 +256,7 @@ internal class CasioHandsFreeService : Service() {
             voice = VoiceNote(uri, file, next)
             onSuccess()
             handler.postDelayed(voiceTimeout, voiceLimit.toLong())
-            return report("Recording voice note · hold CNCT to save.")
+            return report("Recording voice note · hold ${request.gestureLabel} to save.")
         } catch (_: Exception) {
             runCatching { recorder?.release() }
             runCatching { file?.close() }
@@ -376,8 +381,10 @@ internal class CasioHandsFreeService : Service() {
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }.filterNot { context.allowed(it) }.toTypedArray()
 
-        fun arm(context: Context, action: Shortcut, value: String, voiceLimitMillis: Int = VOICE_LIMIT_MS): String? {
+        fun arm(context: Context, gesture: WatchButton, action: Shortcut, value: String,
+                voiceLimitMillis: Int = VOICE_LIMIT_MS): String? {
             if (armed) return "Disarm the current Casio action first."
+            require(gesture == WatchButton.LOWER_LEFT || gesture == WatchButton.FIND_PHONE)
             require(action.handsFree && action.normalize(value) == value)
             require(voiceLimitMillis in 1..VOICE_LIMIT_MS)
             if (missingPermissions(context, action).isNotEmpty()) return "Allow the required permissions before arming."
@@ -385,7 +392,7 @@ internal class CasioHandsFreeService : Service() {
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Casio hands-free", NotificationManager.IMPORTANCE_LOW))
             if (!manager.areNotificationsEnabled() || manager.getNotificationChannel(CHANNEL).importance == NotificationManager.IMPORTANCE_NONE)
                 return "Enable Casio hands-free notifications to arm this action."
-            pendingArm = Arm(action, value, voiceLimitMillis)
+            pendingArm = Arm(gesture, action, value, voiceLimitMillis)
             return try {
                 context.startForegroundService(Intent(context, CasioHandsFreeService::class.java))
                 status = "Arming Casio hands-free…"
@@ -396,9 +403,10 @@ internal class CasioHandsFreeService : Service() {
             }
         }
 
-        fun trigger(action: Shortcut, value: String, receivedAtNanos: Long, onSuccess: () -> Unit): String =
+        fun trigger(gesture: WatchButton, action: Shortcut, value: String,
+                    receivedAtNanos: Long, onSuccess: () -> Unit): String =
             active?.let { service ->
-                service.arm?.takeIf { it.action == action && it.value == value }
+                service.arm?.takeIf { it.gesture == gesture && it.action == action && it.value == value }
                     ?.let { service.run(it, receivedAtNanos, onSuccess) }
             }
                 ?: "Arm this Casio action in Remote first."

@@ -36,6 +36,8 @@ internal class DeviceConnectionsPanel(
     private val gamepadCard = ui.card(inputs, "Gamepads and keyboards")
     private val gamepadStatus = ui.text("No gamepads or keyboards connected", secondary = true)
     private val gadgetbridge = GadgetbridgePanel(activity, ui, bridge, startBridge, testGadgetbridge)
+    private val gadgetbridgeCard = ui.card(inputs, "Gadgetbridge watch")
+    private val gadgetbridgeStatus = ui.text("", secondary = true)
     private val phoneCard = ui.card(outputs, "Phone media")
     private val playerStatus = ui.statusRow(phoneCard, "Selected player")
     private val mediaAccess = ui.action("Allow media access") { openSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) }
@@ -58,13 +60,16 @@ internal class DeviceConnectionsPanel(
     init {
         (watchCard.parent as View).visibility = View.GONE
         (gamepadCard.parent as View).visibility = View.GONE
+        (gadgetbridgeCard.parent as View).visibility = View.GONE
         (desktopCard.parent as View).visibility = View.GONE
         (obsCard.parent as View).visibility = View.GONE
-        ui.add(watchCard, ui.action("Set up Casio watch", onClick = setupWatch), 8)
+        ui.add(watchCard, ui.action("Manage Casio watch", onClick = setupWatch), 8)
         ui.add(gamepadCard, gamepadStatus)
         ui.add(gamepadCard, ui.action("Assign gamepad buttons") { configureController(false) }, 8)
         ui.add(gamepadCard, ui.action("Assign keyboard keys") { configureController(true) }, 8)
         ui.add(gamepadCard, ui.action("Bluetooth settings") { openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) }, 8)
+        ui.add(gadgetbridgeCard, gadgetbridgeStatus)
+        ui.add(gadgetbridgeCard, ui.action("Manage Gadgetbridge watch", onClick = gadgetbridge::configure), 8)
         ui.add(inputs, ui.action("Controls in use", onClick = pairedControls), 8)
 
         ui.add(phoneCard, ui.action("Choose player", onClick = choosePlayer), 8)
@@ -83,8 +88,10 @@ internal class DeviceConnectionsPanel(
         showMic: Boolean,
     ) {
         if (refreshInputs) {
-            (watchCard.parent as View).visibility = if (service.casioConnected) View.VISIBLE else View.GONE
+            (watchCard.parent as View).visibility = if (service.casioWatchAddress != null) View.VISIBLE else View.GONE
             watchStatus.update(service.casioListenerState)
+            (gadgetbridgeCard.parent as View).visibility = if (service.gadgetbridgeEnabled) View.VISIBLE else View.GONE
+            gadgetbridgeStatus.update(gadgetbridge.setupStatus(service))
             val names = AndroidGamepadInput.connectedControls(activity.getSystemService(InputManager::class.java))
                 .map { it.name }.distinct()
             (gamepadCard.parent as View).visibility = if (names.isEmpty()) View.GONE else View.VISIBLE
@@ -94,7 +101,7 @@ internal class DeviceConnectionsPanel(
         playerStatus.update(service.mediaTarget?.let(service::mediaTargetLabel) ?: "No player selected")
         mediaAccess.visibility = if (service.mediaAccessGranted) View.GONE else View.VISIBLE
         computerSetupView.visibility =
-            if (showComputer || service.desktopConnected || service.desktopConnecting) View.VISIBLE else View.GONE
+            if (showComputer || service.desktopAddress != null || service.desktopConnected || service.desktopConnecting) View.VISIBLE else View.GONE
         computerStatus.update(when {
             service.desktopNeedsAssignment -> "Reassign computer"
             service.desktopAddress == null -> "No computer selected"
@@ -108,7 +115,7 @@ internal class DeviceConnectionsPanel(
             else -> "Connect"
         })
         desktopLink.isEnabled = service.active && service.remoteUsesDesktop && service.desktopAddress != null
-        obsSetupView.visibility = if (showObs) View.VISIBLE else View.GONE
+        obsSetupView.visibility = if (showObs || service.obsAddress != null) View.VISIBLE else View.GONE
         obsStatus.update(when {
             service.obsAddress == null -> "No connection configured"
             service.obsPermissionRequired -> "Local network access needed"

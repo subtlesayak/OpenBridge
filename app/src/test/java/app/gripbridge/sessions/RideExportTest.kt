@@ -45,6 +45,7 @@ class RideExportTest {
         val xml = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
             .newDocumentBuilder().parse(output.toString().byteInputStream())
         val namespace = "http://www.topografix.com/GPX/1/1"
+        assertEquals("OpenBridge", xml.documentElement.getAttribute("creator"))
         assertEquals(1, xml.getElementsByTagNameNS(namespace, "trkpt").length)
         assertEquals(0, xml.getElementsByTagNameNS(namespace, "wpt").length)
         val highlights = xml.getElementsByTagNameNS("https://opengrip.app/telemetry/1", "highlight")

@@ -11,6 +11,17 @@ class CasioCnctActionTest {
         assertEquals(CasioFindAction.NEXT_PROFILE, CasioFindAction.fromPreference("NEXT_PROFILE", false))
     }
 
+    @Test fun holdSlotsPreserveOldSwapsAndAcceptTheSameActions() {
+        assertEquals(CasioHoldSlot.FIND, CasioHoldSlot.forGesture(find = false, legacySwapped = true))
+        assertEquals(CasioHoldSlot.CNCT, CasioHoldSlot.forGesture(find = true, legacySwapped = true))
+        assertEquals(CasioHoldSlot.FIND, CasioHoldSlot.forGesture(find = true, legacySwapped = false))
+        assertEquals(CasioCnctAction.NEXT_TARGET, CasioHoldSlot.FIND.action(null, CasioFindAction.NEXT_TARGET))
+        assertEquals(CasioCnctAction.RUN_ROUTINE, CasioHoldSlot.FIND.action(null, CasioFindAction.ROUTINE))
+        assertEquals(CasioCnctAction.START_TIMER, CasioHoldSlot.FIND.action("START_TIMER", CasioFindAction.NEXT_TARGET))
+        assertEquals(CasioCnctAction.WATCH_READY, CasioHoldSlot.FIND.action("WATCH_READY", CasioFindAction.NEXT_TARGET))
+        assertEquals(CasioCnctAction.NEXT_PROFILE, CasioHoldSlot.CNCT.action("NEXT_PROFILE", CasioFindAction.ROUTINE))
+    }
+
     @Test fun shortPressRespectsLegacyCaptureAndUsesSharedActionCommands() {
         assertEquals(CasioShortAction.SHUTTER, CasioShortAction.fromPreference(null, true))
         assertEquals(CasioShortAction.UNASSIGNED, CasioShortAction.fromPreference(null, false))

@@ -17,6 +17,7 @@ import app.gripbridge.core.CnctCommand.Shortcut
 import app.gripbridge.core.RemoteProfile
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import org.avmedia.gshockapi.io.IO.WatchButton
 import org.junit.Test
 
 /** Run only on an isolated emulator with host audio input disabled. No telephone actions are armed. */
@@ -42,14 +43,16 @@ class CasioHandsFreeProbe {
             val originalProfile = bridge.activeRemoteProfile
             val armContext = bridge.casioHandsFreeContext
             try {
-                runner.runOnMainSync { check(CasioHandsFreeService.arm(activity, Shortcut.VOICE_NOTE, "") == null) }
+                runner.runOnMainSync {
+                    check(CasioHandsFreeService.arm(activity, WatchButton.LOWER_LEFT, Shortcut.VOICE_NOTE, "") == null)
+                }
                 waitFor { CasioHandsFreeService.status.startsWith("Armed") }
                 runner.runOnMainSync {
                     val next = if (originalMode == RemoteProfile.CAMERA) RemoteProfile.ANDROID_MEDIA else RemoteProfile.CAMERA
                     bridge.selectRemoteProfile(next)
                     check(bridge.remoteProfile == next && bridge.activeRemoteProfile == originalProfile)
                     check(!CasioHandsFreeService.armed)
-                    check(CasioHandsFreeService.trigger(Shortcut.VOICE_NOTE, "", SystemClock.elapsedRealtimeNanos()) {
+                    check(CasioHandsFreeService.trigger(WatchButton.LOWER_LEFT, Shortcut.VOICE_NOTE, "", SystemClock.elapsedRealtimeNanos()) {
                         error("A disarmed mapping reported success.")
                     }.contains("Arm this"))
                     bridge.selectRemoteProfile(originalMode)
@@ -77,9 +80,9 @@ class CasioHandsFreeProbe {
         val command = Shortcut.VOICE_NOTE
         var result = ""
         var confirmations = 0
-        fun press(receivedAtNanos: Long = SystemClock.elapsedRealtimeNanos()) {
+        fun press(receivedAtNanos: Long = SystemClock.elapsedRealtimeNanos(), button: WatchButton = WatchButton.FIND_PHONE) {
             runner.runOnMainSync {
-                result = CasioHandsFreeService.trigger(command, "", receivedAtNanos) { confirmations++ }
+                result = CasioHandsFreeService.trigger(button, command, "", receivedAtNanos) { confirmations++ }
             }
         }
         try {
@@ -89,16 +92,21 @@ class CasioHandsFreeProbe {
             val beforeArm = SystemClock.elapsedRealtimeNanos()
             runner.runOnMainSync {
                 check(CasioHandsFreeService.missingPermissions(app, command).isEmpty())
-                check(CasioHandsFreeService.arm(activity, command, "", voiceLimitMillis = 3_500) == null)
+                check(CasioHandsFreeService.arm(activity, WatchButton.FIND_PHONE, command, "", voiceLimitMillis = 3_500) == null)
             }
             waitFor { CasioHandsFreeService.status.startsWith("Armed") }
             runner.uiAutomation.executeShellCommand("input keyevent 223").close()
             waitFor { !power.isInteractive }
             press(beforeArm)
-            check(result == "Hold CNCT again after arming.") { result }
+            check(result == "Hold FIND again.") { result }
+            press(button = WatchButton.LOWER_LEFT)
+            check(result.contains("Arm this")) { result }
             check(confirmations == 0)
-            press()
-            check(result.startsWith("Recording voice note")) { result }
+            val freshPress = SystemClock.elapsedRealtimeNanos()
+            press(freshPress)
+            check(result == "Recording voice note · hold FIND to save.") { result }
+            press(freshPress)
+            check(result == "Hold FIND again.") { result }
             check(confirmations == 1)
             SystemClock.sleep(1_500)
             check(!power.isInteractive)
@@ -117,7 +125,7 @@ class CasioHandsFreeProbe {
             regular.keys.forEach { verifyAudio(app, it) }
 
             runner.runOnMainSync {
-                result = CasioHandsFreeService.trigger(command, "", SystemClock.elapsedRealtimeNanos()) { confirmations++ }
+                result = CasioHandsFreeService.trigger(WatchButton.FIND_PHONE, command, "", SystemClock.elapsedRealtimeNanos()) { confirmations++ }
                 check(result.startsWith("Recording voice note")) { result }
                 // Deliver the app timer after MediaRecorder reaches its 8.5-second fallback.
                 SystemClock.sleep(10_500)

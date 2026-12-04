@@ -42,6 +42,7 @@ import app.gripbridge.sony.SONY_CAMERA_PREFIX
 import app.gripbridge.sony.SonyCameraIdentity
 import app.gripbridge.sony.SonyCapture
 import app.gripbridge.sony.SonyRemoteConnection
+import app.gripbridge.sony.sonyCapture
 import app.gripbridge.sony.withSonyPhotoMapping
 import app.gripbridge.remote.CasioWatchInput
 import app.gripbridge.remote.CasioHandsFreeService
@@ -260,6 +261,7 @@ class BridgeService : Service() {
     internal val routineCameraChoices get() = buildMap {
         dji.savedCameras.forEach { put(it.address, it.name) }
         insta360.key?.let { put(it, "Insta360 X4") }
+        sonyWifi.cameraKey?.takeIf { SonyCapture.entries.any(sonyWifi::supports) }?.let { put(it, sonyWifi.cameraName) }
     }
 
     internal val insta360ControlsAllowed get() = active && cameraOwnership.bridgeActionsAllowed &&
@@ -289,6 +291,8 @@ class BridgeService : Service() {
         when {
             target == null -> "Active camera"
             target.isInsta360Target() -> if (target == insta360.key) "Insta360 X4" else "Insta360 X4 · Reconnect camera"
+            target.startsWith(SONY_CAMERA_PREFIX) -> if (target == sonyWifi.cameraKey) sonyWifi.cameraName
+                else "${SonyCameraIdentity.expectedFromSsid(target.removePrefix(SONY_CAMERA_PREFIX)) ?: "Sony Wi-Fi camera"} · Reconnect camera"
             else -> djiCameraStatus(target, gamepadDjiLink(target)).label
         }
 
@@ -786,14 +790,14 @@ class BridgeService : Service() {
 
     private fun findRoutine(id: String?) = id?.let { saved -> routines.firstOrNull { it.id == saved } }
 
-    private fun routineBindings(): Map<String, String> = buildMap {
+    private fun routineBindings(includePhoneButtons: Boolean = false): Map<String, String> = buildMap {
         for (mode in RemoteProfile.entries) for (key in assignableRemoteKeys) {
             sonyTakeMacro(key, mode)?.let { put(sonyRoutineKey(mode, key), it.id) }
         }
         for (mode in RockerMode.entries) for (key in bankRoutineButtons) {
             bankTakeMacro(mode, key)?.let { put(bankRoutineKey(mode, key), it.id) }
         }
-        for (button in PadButton.entries.filterNot(PadButton::onScreen)) {
+        for (button in PadButton.entries.filter { includePhoneButtons || !it.onScreen }) {
             val id = when (gamepadAction(button)) {
                 PadAction.RUN_ROUTINE -> gamepadRoutine(button)?.id
                 PadAction.START_TAKE -> TakeMacro.START.name
@@ -806,13 +810,7 @@ class BridgeService : Service() {
             gadgetbridgeRoutine(gesture)?.let { put(gesture.preferenceKey, it.id) }
         }
         casioShortRoutine?.let { put("casio_short_routine", it.id) }
-        casioFindRoutine?.let { put("casio_find_routine", it.id) }
-        val cnctRoutine = when (val command = casioCnctAction.command) {
-            CnctCommand.SavedRoutine -> cnctValue
-            is CnctCommand.Macro -> command.take.name
-            else -> null
-        }
-        if (cnctRoutine != null) put("casio_cnct_value", cnctRoutine)
+        for (slot in CasioHoldSlot.entries) casioHoldRoutine(slot)?.let { put(slot.valueKey, it.id) }
     }
 
     private fun phoneActionKey(settings: TakeMacroSettings): Pair<PhoneControl, String?>? =
@@ -841,8 +839,10 @@ class BridgeService : Service() {
             bindings[slot] == routine.id ||
                 (shareRoutinesAcrossRemotes && routine.id in used) ||
                 (routine.id !in used && phoneActionKey(takeMacroSettings(routine)) !in occupied &&
-                    (casioCnctAction != CasioCnctAction.OPEN_APP ||
-                        phoneActionKey(takeMacroSettings(routine)) != (PhoneControl.OPEN_APP to cnctValue)))
+                    CasioHoldSlot.entries.none { hold ->
+                        casioHoldAction(hold) == CasioCnctAction.OPEN_APP &&
+                            phoneActionKey(takeMacroSettings(routine)) == (PhoneControl.OPEN_APP to casioHoldValue(hold))
+                    })
         }
     }
 
@@ -868,6 +868,7 @@ class BridgeService : Service() {
         gadgetbridgeFeedback = ""
         lastGadgetbridgeGesture = null
         refreshGadgetbridgeInput()
+        releaseDesktopIfUnused()
     }
 
     internal fun gadgetbridgeRoutine(gesture: GadgetbridgeGesture) =
@@ -883,6 +884,8 @@ class BridgeService : Service() {
         if (!prepareRemoteChange()) return false
         profilePrefs.edit().putString(gesture.preferenceKey, routine?.id).apply()
         gadgetbridgeFeedback = ""
+        lastGadgetbridgeGesture = null
+        releaseDesktopIfUnused()
         return true
     }
 
@@ -933,6 +936,7 @@ class BridgeService : Service() {
             routine == bankTakeMacro(mode, key) || (routine != null && routine !in routines) ||
             !canAssignRoutine(bankRoutineKey(mode, key), routine) || !prepareRemoteChange()) return
         profilePrefs.edit().putString(bankRoutineKey(mode, key), routine?.id).apply()
+        releaseDesktopIfUnused()
     }
 
     private fun routineDesktopAction(take: RoutineRef): MediaMappingAction {
@@ -997,7 +1001,7 @@ class BridgeService : Service() {
 
     internal fun routineName(take: RoutineRef) = takeMacroSettings(take).name ?: take.label
 
-    internal fun routineStepReassignment(settings: TakeMacroSettings, step: RoutineStepKind): String? =
+    private fun routineStepReassignment(settings: TakeMacroSettings, step: RoutineStepKind): String? =
         when (step) {
             RoutineStepKind.DESKTOP -> "Reassign computer".takeIf { desktopNeedsAssignment }
             RoutineStepKind.OBS -> "Reassign connection".takeIf { settings.obsNeedsAssignment }
@@ -1013,27 +1017,45 @@ class BridgeService : Service() {
 
     internal fun routineDestinations(take: RoutineRef): String {
         val settings = takeMacroSettings(take)
-        return settings.order.filter(settings::includes).joinToString("\n") { step ->
-            when (step) {
-                RoutineStepKind.CAMERA -> settings.cameraTarget?.let(::routineCameraLabel) ?: activeCameraDestination()
-                RoutineStepKind.PHONE -> phonePlaybackDestination(settings.phoneAction, routinePhoneTarget(settings))
-                RoutineStepKind.DESKTOP -> desktopPlaybackDestination()
-                RoutineStepKind.PHONE_CONTROL -> phoneControlLabel(settings)
-                RoutineStepKind.OBS -> routineStepReassignment(settings, step)?.let { "OBS · $it" } ?: when {
-                    obsAddress == null -> "OBS · Configure connection"
-                    obsPermissionRequired -> "OBS · Allow Local network access"
-                    else -> "OBS"
+        return settings.order.filter(settings::includes).joinToString("\n") { routineStepPreview(settings, it) }
+            .ifBlank { "No steps assigned" }
+    }
+
+    internal fun routineStepPreview(settings: TakeMacroSettings, step: RoutineStepKind): String {
+        val reassignment = routineStepReassignment(settings, step)
+        val recordingAction = if (settings.recording) "Start recording" else "Stop recording"
+        val (action, destination) = when (step) {
+            RoutineStepKind.CAMERA -> {
+                val cameraAction = when {
+                    settings.x4Preset != null -> "Apply X4 shooting preset"
+                    settings.shootingMode != null -> "Select ${settings.shootingMode.label} mode"
+                    settings.cameraPhoto -> "Take photo"
+                    else -> recordingAction
                 }
-                RoutineStepKind.RIDE -> if (RideSessionService.state.value?.rideId != null)
-                    "Active ride" else "Ride highlight · Start a ride"
-                RoutineStepKind.MIC -> routineStepReassignment(settings, step)?.let { "USB microphone · $it" }
-                    ?: routineMicIdentity()?.name ?: "USB microphone · Read receiver status"
-                RoutineStepKind.TASKER -> listOfNotNull("Tasker", settings.taskerTask ?: routineStepReassignment(settings, step))
-                    .joinToString(" · ")
-                RoutineStepKind.WAKE -> routineStepReassignment(settings, step)?.let { "Wake computer · $it" }
-                    ?: "Wake computer"
+                cameraAction to (settings.cameraTarget?.let(::routineCameraLabel) ?: activeCameraDestination())
             }
-        }.ifBlank { "No steps assigned" }
+            RoutineStepKind.PHONE ->
+                settings.phoneAction.label() to phonePlaybackDestination(settings.phoneAction, routinePhoneTarget(settings))
+            RoutineStepKind.DESKTOP -> settings.desktopAction.label() to desktopPlaybackDestination()
+            RoutineStepKind.PHONE_CONTROL -> phoneControlLabel(settings) to "This phone"
+            RoutineStepKind.OBS -> recordingAction to when {
+                reassignment != null -> "OBS · $reassignment"
+                obsAddress == null -> "OBS · Configure connection"
+                obsPermissionRequired -> "OBS · Allow Local network access"
+                else -> "OBS"
+            }
+            RoutineStepKind.RIDE -> "Add ride highlight" to
+                (if (RideSessionService.state.value?.rideId != null) "Active ride" else "Start a ride")
+            RoutineStepKind.MIC -> settings.micPreset.label to
+                (reassignment?.let { "USB microphone · $it" }
+                    ?: routineMicIdentity()?.name ?: "USB microphone · Read receiver status")
+            RoutineStepKind.TASKER -> "Run task" to
+                listOfNotNull("Tasker", settings.taskerTask ?: reassignment).joinToString(" · ")
+            RoutineStepKind.WAKE -> "Wake computer" to
+                (reassignment ?: desktopName?.takeIf { settings.wakeTarget?.mac.equals(desktopAddress, ignoreCase = true) }
+                    ?: "Configured Wake-on-LAN target")
+        }
+        return "$action → $destination"
     }
 
     internal fun phoneControlLabel(settings: TakeMacroSettings): String =
@@ -1133,11 +1155,11 @@ class BridgeService : Service() {
         for (gesture in GadgetbridgeGesture.entries) {
             if (gadgetbridgeRoutine(gesture) == routine) edit.remove(gesture.preferenceKey)
         }
-        if (casioCnctAction.command == CnctCommand.SavedRoutine && cnctValue == routine.id) {
-            edit.remove("casio_cnct_action").remove("casio_cnct_value")
+        for (slot in CasioHoldSlot.entries) {
+            if (casioHoldAction(slot).command == CnctCommand.SavedRoutine && casioHoldValue(slot) == routine.id) {
+                edit.putString(slot.actionKey, CasioCnctAction.WATCH_READY.name).remove(slot.valueKey)
+            }
         }
-        if (casioFindRoutine == routine) edit.remove("casio_find_routine")
-            .putString("casio_find_action", CasioFindAction.UNASSIGNED.name)
         if (casioShortRoutine == routine) {
             edit.putString("casio_short_action", CasioShortAction.UNASSIGNED.name)
                 .putBoolean("casio_short_capture", false).remove("casio_short_routine")
@@ -1298,7 +1320,9 @@ class BridgeService : Service() {
     internal val desktopPairing get() = desktop.pairing
     internal val desktopConnecting get() = desktop.connecting
     internal val desktopStatus get() = desktop.status
-    private data class DesktopResumeTarget(val address: String, val profileId: String, val target: RemoteProfile)
+    private data class DesktopResumeTarget(
+        val address: String, val profileId: String, val target: RemoteProfile, val keepForManualRoutines: Boolean,
+    )
     private var desktopResumeTarget: DesktopResumeTarget? = null
     private val casio by lazy {
         CasioWatchInput(this, ::acceptCasioGesture, ::log, onAdvertisement = ::prepareCasioPhoneActions)
@@ -1309,14 +1333,38 @@ class BridgeService : Service() {
     internal val hasDndAccess get() = phoneControls.hasDndAccess
     internal fun shortcutAppLabel(packageName: String) = cnctShortcuts.appLabel(packageName)
     internal fun cnctApps() = cnctShortcuts.apps()
-    internal val cnctValue get() = profilePrefs.getString("casio_cnct_value", null)
-    internal val cnctSummary get(): String {
-        val action = casioCnctAction
-        if (action.command == CnctCommand.SavedRoutine)
-            return findRoutine(cnctValue)?.let(::routineName) ?: "Choose a routine"
-        val shortcut = action.command as? CnctCommand.Shortcut ?: return action.summary
-        return cnctValue?.let { cnctShortcuts.label(shortcut, it) } ?: action.summary
+    internal fun casioHoldSlot(find: Boolean) = CasioHoldSlot.forGesture(find, casioHoldsSwapped)
+    internal fun casioHoldAction(slot: CasioHoldSlot) =
+        slot.action(profilePrefs.getString(slot.actionKey, null), casioFindAction)
+    internal fun casioHoldValue(slot: CasioHoldSlot) = profilePrefs.getString(slot.valueKey, null)
+    internal fun casioHoldTarget(slot: CasioHoldSlot) = profilePrefs.getString(slot.cameraKey, null)
+    internal fun casioHoldRoutine(slot: CasioHoldSlot): RoutineRef? = when (val command = casioHoldAction(slot).command) {
+        CnctCommand.SavedRoutine -> findRoutine(casioHoldValue(slot))
+        is CnctCommand.Macro -> command.take.routine
+        else -> null
     }
+    internal fun casioHoldSummary(slot: CasioHoldSlot): String {
+        val action = casioHoldAction(slot)
+        val value = casioHoldValue(slot)
+        if (action.command == CnctCommand.SavedRoutine)
+            return casioHoldRoutine(slot)?.let(::routineName) ?: "Choose a routine"
+        val shortcut = action.command as? CnctCommand.Shortcut ?: return action.summary
+        return value?.let { cnctShortcuts.label(shortcut, it) }
+            ?: if (shortcut.requiresLocalDestination) "${shortcut.label} · Reassign" else action.summary
+    }
+
+    internal fun casioHoldDestination(slot: CasioHoldSlot) =
+        casioDestination(casioHoldAction(slot).command, casioHoldTarget(slot), casioHoldRoutine(slot))
+
+    internal fun casioHoldActions(slot: CasioHoldSlot): List<CasioCnctAction> {
+        val current = casioHoldAction(slot)
+        val other = CasioHoldSlot.entries.first { it != slot }
+        return CasioCnctAction.entries.filter { action ->
+            action == current || action in setOf(CasioCnctAction.WATCH_READY, CasioCnctAction.RUN_ROUTINE) ||
+                (action != casioHoldAction(other) && action.command != casioShortAction.command)
+        }
+    }
+
     private var casioAcceptAfter = 0L
     private var casioRideHighlightAcceptAfter = 0L
     private data class CasioPhoneActions(
@@ -1335,9 +1383,6 @@ class BridgeService : Service() {
     internal val casioShortRoutine get() = findRoutine(profilePrefs.getString("casio_short_routine", null))
     internal val casioShortCameraTarget get() = profilePrefs.getString(CasioShortAction.CAMERA_TARGET_KEY, null)
     internal val casioShortDestination get() = casioDestination(casioShortAction.command, casioShortCameraTarget, casioShortRoutine)
-    internal val casioCnctCameraTarget get() = profilePrefs.getString(CasioCnctAction.CAMERA_TARGET_KEY, null)
-    internal val casioCnctDestination get() = casioDestination(casioCnctAction.command, casioCnctCameraTarget, findRoutine(cnctValue))
-
     private fun casioDestination(command: CnctCommand?, cameraTarget: String?, routine: RoutineRef?): String? = when (command) {
         is CnctCommand.Macro -> routineDestinations(command.take.routine)
         CnctCommand.SavedRoutine -> routine?.let(::routineDestinations)
@@ -1346,6 +1391,8 @@ class BridgeService : Service() {
         CnctCommand.Combined -> combinedDestination(ShutterInput.CASIO)
         is CnctCommand.Session -> if (RideSessionService.state.value?.rideId != null)
             "Active ride" else "Ride highlight · Start a ride"
+        CnctCommand.NextTarget -> remoteProfile.casioFindTarget().label()
+        CnctCommand.NextProfile -> namedProfiles.next?.name ?: "No other profile"
         CnctCommand.Shazam -> "Shazam on this phone"
         is CnctCommand.Volume -> "Phone media volume"
         else -> command?.cameraMapping?.let {
@@ -1363,23 +1410,30 @@ class BridgeService : Service() {
     internal val casioFindAction get() = CasioFindAction.fromPreference(
         profilePrefs.getString("casio_find_action", null), profilePrefs.getBoolean("casio_find_switch", false),
     )
-    internal val casioFindDestination get() = when (casioFindAction) {
-        CasioFindAction.NEXT_TARGET -> remoteProfile.casioFindTarget().label()
-        CasioFindAction.NEXT_PROFILE -> namedProfiles.next?.name ?: "No other profile"
-        CasioFindAction.ROUTINE -> casioFindRoutine?.let(::routineName) ?: "Choose a saved action"
-        CasioFindAction.UNASSIGNED -> ""
+    private val casioHoldsUseDesktop get() = CasioHoldSlot.entries.any { slot ->
+        when (casioHoldAction(slot).command) {
+            is CnctCommand.DesktopMedia -> true
+            CnctCommand.Combined -> combinedActions.desktop != MediaMappingAction.UNASSIGNED
+            else -> false
+        }
     }
-    internal val casioCnctAction get() = CasioCnctAction.fromPreference(profilePrefs.getString("casio_cnct_action", null))
-    private val cnctUsesDesktop get() = when (casioCnctAction.command) {
-        is CnctCommand.DesktopMedia -> true
-        CnctCommand.Combined -> combinedActions.desktop != MediaMappingAction.UNASSIGNED
-        else -> false
-    }
-    internal val remoteUsesDesktop get() = coordinator.gripUsesDesktop(combinedActions.desktop) || cnctUsesDesktop ||
-        routines.any { routineDesktopAction(it) != MediaMappingAction.UNASSIGNED } ||
-        casioShortAction.command is CnctCommand.DesktopMedia || PadButton.entries.any {
-        gamepadAction(it).media?.availableOnDesktop == true && gamepadMediaTarget(it).resolve(remoteProfile) == PadMediaTarget.COMPUTER
-    }
+    private val hasDesktopRoutines get() = routines.any { routineDesktopAction(it) != MediaMappingAction.UNASSIGNED }
+    private val directDesktopMappingsUseLink get() = coordinator.gripUsesDesktop(combinedActions.desktop) ||
+        casioHoldsUseDesktop || casioShortAction.command is CnctCommand.DesktopMedia ||
+        PadButton.entries.any {
+            gamepadAction(it).media?.availableOnDesktop == true &&
+                gamepadMediaTarget(it).resolve(remoteProfile) == PadMediaTarget.COMPUTER
+        }
+    private val desktopMappingsUseLink get() = directDesktopMappingsUseLink || hasDesktopRoutines &&
+        routineBindings(includePhoneButtons = true).any { (slot, routine) ->
+            (gadgetbridgeEnabled || !slot.startsWith("gadgetbridge_routine_")) &&
+                routineDesktopAction(RoutineRef(routine)) != MediaMappingAction.UNASSIGNED
+        }
+
+    internal val remoteUsesDesktop get() = hasDesktopRoutines || directDesktopMappingsUseLink
+    private fun keepDesktopLink(keepForManualRoutines: Boolean) =
+        desktopMappingsUseLink || keepForManualRoutines && hasDesktopRoutines
+
     private val sonyRoutinesUseAndroid get() = assignableRemoteKeys.any { key ->
         sonyTakeMacro(key)?.let(::takeMacroSettings)?.phoneAction
             ?.let { it != MediaMappingAction.UNASSIGNED } == true
@@ -1403,13 +1457,12 @@ class BridgeService : Service() {
                 ?.let { phone -> phone != MediaMappingAction.UNASSIGNED } == true
             else -> action.media != null && gamepadMediaTarget(it).resolve(remoteProfile) == PadMediaTarget.PHONE
         }
-    } || when (val command = casioCnctAction.command) {
-        is CnctCommand.PhoneMedia -> true
-        is CnctCommand.Macro -> takeMacroSettings(command.take.routine).phoneAction != MediaMappingAction.UNASSIGNED
-        CnctCommand.SavedRoutine -> findRoutine(cnctValue)?.let(::takeMacroSettings)?.phoneAction
-            ?.let { it != MediaMappingAction.UNASSIGNED } == true
-        CnctCommand.Combined -> combinedActions.android != MediaMappingAction.UNASSIGNED
-        else -> false
+    } || CasioHoldSlot.entries.any { slot ->
+        when (casioHoldAction(slot).command) {
+            is CnctCommand.PhoneMedia -> true
+            CnctCommand.Combined -> combinedActions.android != MediaMappingAction.UNASSIGNED
+            else -> casioHoldRoutine(slot)?.let { takeMacroSettings(it).phoneAction != MediaMappingAction.UNASSIGNED } == true
+        }
     }
     private var mediaAccessAtLastCheck = false
     internal val remoteProfile get() = coordinator.profile
@@ -1619,6 +1672,7 @@ class BridgeService : Service() {
     private fun applyNamedRemoteProfile(previousDesktop: String?) {
         loadRemoteProfileSettings()
         gadgetbridgeFeedback = ""
+        lastGadgetbridgeGesture = null
         refreshGadgetbridgeInput()
         resetCasioProfileActions()
         if (desktopAddress != previousDesktop) {
@@ -1792,7 +1846,7 @@ class BridgeService : Service() {
         if (!desktopAvailable()) return
         val address = desktopAddress ?: return
         if (!prepareRemoteChange()) return
-        desktop.connect(address)
+        desktop.connect(address, keepForManualRoutines = !desktopMappingsUseLink)
     }
 
     internal fun pairDesktop(onReady: () -> Unit): Boolean {
@@ -1808,20 +1862,22 @@ class BridgeService : Service() {
 
     internal fun suspendDesktop() {
         if (!desktopConnected && !desktopConnecting) return
-        desktopResumeTarget = desktopAddress?.takeIf { remoteUsesDesktop }
-            ?.let { DesktopResumeTarget(it, activeRemoteProfile.id, remoteProfile) }
+        val keepForManualRoutines = desktop.keepsManualRoutines
+        desktopResumeTarget = desktopAddress?.takeIf { keepDesktopLink(keepForManualRoutines) }
+            ?.let { DesktopResumeTarget(it, activeRemoteProfile.id, remoteProfile, keepForManualRoutines) }
         desktop.stop("Desktop paused while OpenBridge is in the background.")
     }
 
     internal fun resumeDesktop() {
         val saved = desktopResumeTarget ?: return
         desktopResumeTarget = null
-        val current = DesktopResumeTarget(desktopAddress.orEmpty(), activeRemoteProfile.id, remoteProfile)
-        if (saved != current || !desktopAvailable()) {
+        val current = DesktopResumeTarget(desktopAddress.orEmpty(), activeRemoteProfile.id, remoteProfile,
+            saved.keepForManualRoutines)
+        if (saved != current || !desktopAvailable() || !keepDesktopLink(saved.keepForManualRoutines)) {
             desktop.stop()
             return
         }
-        desktop.connect(saved.address)
+        desktop.connect(saved.address, saved.keepForManualRoutines)
     }
 
     internal fun disconnectDesktop() {
@@ -1832,16 +1888,20 @@ class BridgeService : Service() {
 
     private fun releaseDesktopIfUnused() {
         if (!desktopConnected && !desktopConnecting && desktopResumeTarget == null) return
-        if (remoteUsesDesktop) return
+        val keepForManualRoutines = desktopResumeTarget?.keepForManualRoutines ?: desktop.keepsManualRoutines
+        if (keepDesktopLink(keepForManualRoutines)) return
         desktopResumeTarget = null
         desktop.stop()
     }
     internal fun pairedCasioWatches() = casio.pairedWatches()
     internal val controlInputsPaused get() = !cameraOwnership.bridgeActionsAllowed || !remoteActionsArmed
+    internal val savedSonyGrip get() = sony.hasSavedPeer
     internal val pairedSonyGrip get() = sony.savedPeerBonded
     internal val sonyGripReady get() = active && !controlInputsPaused && runCatching { sony.pairingLinkReady }.getOrDefault(false)
     internal val casioConnected get() = active && casio.connected
     internal val casioListenerState get() = when {
+        !hasPermissions() -> "Allow Nearby devices access"
+        !bluetoothEnabled -> "Bluetooth off"
         !active -> "Bridge off"
         controlInputsPaused -> "Remote actions paused"
         else -> casio.status
@@ -1867,7 +1927,16 @@ class BridgeService : Service() {
         if (active && address != null) casio.start(address) else casio.stop()
     }
 
+    internal fun casioShortActions() = CasioShortAction.entries.filter { action ->
+        action == casioShortAction || action in setOf(CasioShortAction.ROUTINE, CasioShortAction.UNASSIGNED) ||
+            CasioHoldSlot.entries.none { action.command == casioHoldAction(it).command }
+    }
+
     internal fun setCasioShortAction(action: CasioShortAction, routine: RoutineRef? = null, cameraTarget: String? = null): Boolean {
+        if (action !in casioShortActions()) {
+            remoteFeedback = "This action is already assigned to another watch button."
+            return false
+        }
         if (!canAssignRoutine("casio_short_routine", routine)) return false
         if ((action == CasioShortAction.ROUTINE && routine !in routines) ||
             (cameraTarget != null && action.cameraAction?.let { cameraTarget in gamepadCameraChoices(it) } != true)) {
@@ -1885,9 +1954,8 @@ class BridgeService : Service() {
         return true
     }
 
-    internal val casioFindRoutine get() = if (casioFindAction == CasioFindAction.ROUTINE)
-        findRoutine(profilePrefs.getString("casio_find_routine", null)) else null
-    internal val casioHoldsSwapped get() = profilePrefs.getBoolean("casio_holds_swapped", false)
+    internal val casioFindRoutine get() = casioHoldRoutine(CasioHoldSlot.FIND)
+    private val casioHoldsSwapped get() = profilePrefs.getBoolean("casio_holds_swapped", false)
 
     internal fun setCasioHoldsSwapped(swapped: Boolean) {
         if (swapped == casioHoldsSwapped || !prepareRemoteChange()) return
@@ -1896,18 +1964,19 @@ class BridgeService : Service() {
     }
 
     internal fun setCasioFindAction(action: CasioFindAction, routine: RoutineRef? = null) {
-        if (action == casioFindAction && routine == casioFindRoutine) return
-        if (action == CasioFindAction.ROUTINE && (routine == null || !canAssignRoutine("casio_find_routine", routine))) return
-        if (!prepareRemoteChange()) return
-        profilePrefs.edit().putString("casio_find_action", action.name)
-            .putBoolean("casio_find_switch", action == CasioFindAction.NEXT_TARGET)
-            .putString("casio_find_routine", routine?.id).apply()
-        casioFeedback = ""
+        setCasioHoldAction(CasioHoldSlot.FIND, CasioHoldSlot.FIND.action(null, action), routine?.id)
     }
 
-    internal fun setCasioCnctAction(
-        action: CasioCnctAction, value: String? = null, cameraTarget: String? = null,
+    internal fun setCasioCnctAction(action: CasioCnctAction, value: String? = null, cameraTarget: String? = null) =
+        setCasioHoldAction(CasioHoldSlot.CNCT, action, value, cameraTarget)
+
+    internal fun setCasioHoldAction(
+        slot: CasioHoldSlot, action: CasioCnctAction, value: String? = null, cameraTarget: String? = null,
     ): Boolean {
+        if (action !in casioHoldActions(slot)) {
+            remoteFeedback = "This action is already assigned to another watch button."
+            return false
+        }
         val normalized = when (val command = action.command) {
             is CnctCommand.Shortcut -> command.normalize(value.orEmpty()) ?: return false
             CnctCommand.SavedRoutine -> findRoutine(value)?.id ?: return false
@@ -1922,7 +1991,7 @@ class BridgeService : Service() {
             is CnctCommand.Macro -> command.take.routine
             else -> null
         }
-        if (!canAssignRoutine("casio_cnct_value", routine)) return false
+        if (!canAssignRoutine(slot.valueKey, routine)) return false
         if (action == CasioCnctAction.OPEN_APP && routines.any {
                 phoneActionKey(takeMacroSettings(it)) == (PhoneControl.OPEN_APP to normalized) &&
                     it.id in routineBindings().values
@@ -1930,10 +1999,10 @@ class BridgeService : Service() {
             remoteFeedback = "This app shortcut is already assigned to another input."
             return false
         }
-        if (action == casioCnctAction && normalized == cnctValue && cameraTarget == casioCnctCameraTarget) return true
+        if (action == casioHoldAction(slot) && normalized == casioHoldValue(slot) && cameraTarget == casioHoldTarget(slot)) return true
         if (!prepareRemoteChange()) return false
-        profilePrefs.edit().putString("casio_cnct_action", action.name).putString("casio_cnct_value", normalized)
-            .putString(CasioCnctAction.CAMERA_TARGET_KEY, cameraTarget).apply()
+        profilePrefs.edit().putString(slot.actionKey, action.name).putString(slot.valueKey, normalized)
+            .putString(slot.cameraKey, cameraTarget).apply()
         resetCasioProfileActions()
         releaseDesktopIfUnused()
         return true
@@ -1988,6 +2057,7 @@ class BridgeService : Service() {
             return false
         }
         val hadRoutine = routineArmed || takeMacros.executing
+        cnctShortcuts.cancel()
         rearmRemoteInput()
         if (!inputIdentificationActive) resetInputIdentificationResults()
         if (!hadRoutine) takeMacros.clear()
@@ -2227,6 +2297,11 @@ class BridgeService : Service() {
         }
     }
 
+    internal fun routineSupportsRecordingTrigger(take: RoutineRef): Boolean {
+        val target = takeMacroSettings(take).cameraTarget
+        return target?.let { !it.isInsta360Target() && !it.startsWith(SONY_CAMERA_PREFIX) } ?: true
+    }
+
     internal fun runTakeMacroFromUi(
         take: RoutineRef,
         delayMs: Long = 0,
@@ -2238,6 +2313,8 @@ class BridgeService : Service() {
         remoteFeedback = when {
             !active || !cameraOwnership.bridgeActionsAllowed ->
                 "Turn on the bridge and close any camera test before running a routine."
+            recordingTarget != null && !routineSupportsRecordingTrigger(take) ->
+                "Recording-event triggers require a DJI camera with current recording status."
             recordingTarget != null -> {
                 val target = takeMacroSettings(take).cameraTarget
                 val current = confirmedRecordingState(routineDjiLink(target))
@@ -2304,15 +2381,35 @@ class BridgeService : Service() {
         val settings = takeMacroSettings(take)
         val cameraClient = routineDjiLink(settings.cameraTarget)
         val instaTarget = settings.cameraTarget?.takeIf { settings.cameraEnabled && it.isInsta360Target() }
+        val instaOpenedAt = instaTarget?.takeIf { it == insta360.key }?.let { insta360.readyAtNanos }
+        fun instaUnavailable(): String? = when {
+            instaTarget == null -> null
+            instaOpenedAt == null || insta360.key != instaTarget -> "Reconnect the assigned Insta360 X4."
+            insta360.readyAtNanos != instaOpenedAt -> "X4 connection changed. Trigger the routine again."
+            else -> null
+        }
+        val sonyTarget = settings.cameraTarget?.takeIf { settings.cameraEnabled && it.startsWith(SONY_CAMERA_PREFIX) }
+        val sonyCapture = settings.sonyCapture().takeIf { sonyTarget != null }
+        val sonyOpenedAt = sonyTarget?.takeIf { sonyWifi.cameraKey == it }?.let { sonyWifi.controlsReadyAtNanos }
+        if (sonyOpenedAt != null && receivedAtNanos != null && receivedAtNanos <= sonyOpenedAt)
+            return "Sony camera connection changed. Trigger the routine again."
+        fun sonyUnavailable(): String? = when {
+            sonyTarget == null -> null
+            sonyCapture == null -> "Choose photo, start recording, or stop recording for the Sony camera."
+            sonyWifi.cameraKey != sonyTarget || sonyOpenedAt == null -> "Reconnect the assigned Sony camera."
+            sonyWifi.controlsReadyAtNanos != sonyOpenedAt -> "Sony camera connection changed. Trigger the routine again."
+            !sonyWifi.supports(sonyCapture) -> "The Sony camera does not report ${sonyCapture.label} right now."
+            else -> null
+        }
         if (settings.cameraEnabled && profilePrefs.contains("take_${take.id}_x4_preset")) {
             if (settings.x4Preset == null) return "Edit the invalid X4 shooting preset before running this routine."
             if (instaTarget == null) return "Reassign the X4 camera for this shooting preset."
         }
         if (instaTarget != null && receivedAtNanos != null && receivedAtNanos <= insta360.readyAtNanos)
             return "Camera connection changed. Trigger the routine again."
-        if (instaTarget != null && delayMs > 0) return "Run Insta360 routines directly or assign them to a button."
-        if (instaTarget != null && settings.condition == RoutineCondition.CAMERA_READY &&
-            insta360.key != instaTarget) return "Reconnect the assigned Insta360 X4."
+        if (instaTarget != null && settings.condition == RoutineCondition.CAMERA_READY) {
+            instaUnavailable()?.let { return it }
+        }
         if (settings.cameraEnabled && receivedAtNanos != null && cameraClient != null &&
             receivedAtNanos <= cameraClient.controlLinkOpenedAtNanos)
             return "Camera connection changed. Trigger the routine again."
@@ -2321,9 +2418,12 @@ class BridgeService : Service() {
         val phoneTarget = routinePhoneTarget(settings)
         fun allowed() = when (settings.condition) {
             RoutineCondition.ALWAYS -> true
-            RoutineCondition.CAMERA_READY -> if (instaTarget != null) insta360.key == instaTarget
-                else cameraSession?.hasFreshStatus == true &&
+            RoutineCondition.CAMERA_READY -> when {
+                instaTarget != null -> instaUnavailable() == null
+                sonyTarget != null -> sonyUnavailable() == null
+                else -> cameraSession?.hasFreshStatus == true &&
                     cameraSession.camera?.power == 0 && !cameraSession.trafficSuspended
+            }
             RoutineCondition.PLAYER_ACTIVE -> phoneTarget in mediaTargets()
             RoutineCondition.RIDE_ACTIVE -> RideSessionService.state.value?.rideId != null
         }
@@ -2344,34 +2444,43 @@ class BridgeService : Service() {
             } else null
             val needsCamera = settings.cameraEnabled || settings.condition == RoutineCondition.CAMERA_READY ||
                 recordingChange != null
-            fun unavailable(): String? = when {
-                !active || !cameraOwnership.bridgeActionsAllowed -> "The bridge is unavailable."
-                activeRemoteProfile.id != profile -> "The remote profile changed."
-                !allowed() -> "${settings.condition.label} required."
-                needsCamera && (cameraSession?.auth != DjiSession.Auth.AUTHORIZED ||
-                    !cameraSession.hasFreshStatus || cameraSession.trafficSuspended ||
-                    cameraClient?.controlLinkOpenedAtNanos != cameraOpenedAt) -> "${routineCameraLabel(settings.cameraTarget)} · unavailable."
-                ride != null && RideSessionService.state.value?.rideId != ride ->
-                    "The original ride is no longer active."
-                needsPlayer && phoneTarget == PHONE_PLAYER_REASSIGN -> "Reassign the routine’s phone media app."
-                needsPlayer && (player == null || player != mediaOutput.routineTargetSession(phoneTarget)) ->
-                    "The selected player session is unavailable."
-                needsDesktop && !desktop.readyForRoutine(computerAddress) -> "Connect the selected computer before arming."
-                settings.usesObs && settings.obsNeedsAssignment -> "Reassign the OBS connection in this routine."
-                settings.usesObs && (obsAddress == null || obsPermissionRequired) -> "OBS is unavailable."
-                settings.micPreset != RoutineMicPreset.NONE && micNeedsReassignment(settings, mic) ->
-                    "Reassign the USB microphone in this routine."
-                settings.micPreset != RoutineMicPreset.NONE &&
-                    (mic == null || mic !== routineMic || micUsb?.available(mic.device) != true) ->
-                    "Read your USB receiver in Devices before arming this routine."
-                else -> null
+            fun unavailable(): String? {
+                if (needsCamera) {
+                    (instaUnavailable() ?: sonyUnavailable())?.let { return it }
+                }
+                return when {
+                    !active || !cameraOwnership.bridgeActionsAllowed -> "The bridge is unavailable."
+                    activeRemoteProfile.id != profile -> "The remote profile changed."
+                    !allowed() -> "${settings.condition.label} required."
+                    needsCamera && instaTarget == null && sonyTarget == null && (cameraSession?.auth != DjiSession.Auth.AUTHORIZED ||
+                        !cameraSession.hasFreshStatus || cameraSession.trafficSuspended ||
+                        cameraClient?.controlLinkOpenedAtNanos != cameraOpenedAt) -> "${routineCameraLabel(settings.cameraTarget)} · unavailable."
+                    ride != null && RideSessionService.state.value?.rideId != ride ->
+                        "The original ride is no longer active."
+                    needsPlayer && phoneTarget == PHONE_PLAYER_REASSIGN -> "Reassign the routine’s phone media app."
+                    needsPlayer && (player == null || player != mediaOutput.routineTargetSession(phoneTarget)) ->
+                        "The selected player session is unavailable."
+                    needsDesktop && !desktop.readyForRoutine(computerAddress) -> "Connect the selected computer before arming."
+                    settings.usesObs && settings.obsNeedsAssignment -> "Reassign the OBS connection in this routine."
+                    settings.usesObs && (obsAddress == null || obsPermissionRequired) -> "OBS is unavailable."
+                    settings.micPreset != RoutineMicPreset.NONE && micNeedsReassignment(settings, mic) ->
+                        "Reassign the USB microphone in this routine."
+                    settings.micPreset != RoutineMicPreset.NONE &&
+                        (mic == null || mic !== routineMic || micUsb?.available(mic.device) != true) ->
+                        "Read your USB receiver in Devices before arming this routine."
+                    else -> null
+                }
             }
             unavailable()?.let { return it }
             TakeMacroRunner.Trigger(
                 SystemClock.elapsedRealtime() + delayMs, description, recordingChange,
                 requiresCamera = needsCamera,
                 requiresMicrophone = settings.micPreset != RoutineMicPreset.NONE,
-                cameraLink = if (cameraClient === dji) RoutineCameraLink.PRIMARY else RoutineCameraLink.SECONDARY,
+                cameraLink = when {
+                    instaTarget != null || sonyTarget != null -> RoutineCameraLink.WIFI
+                    cameraClient === dji -> RoutineCameraLink.PRIMARY
+                    else -> RoutineCameraLink.SECONDARY
+                },
                 requiresDesktop = needsDesktop,
                 rideId = ride,
                 unavailable = ::unavailable,
@@ -2383,7 +2492,7 @@ class BridgeService : Service() {
             TakeMacroRunner.Step("Insta360 X4", settings.camera, cancel = {
                 if (dispatched) insta360.cancel()
             }) { deadline, finish ->
-                val blocked = shutterInput?.takeIf { settings.cameraPhoto }?.let(::shutterBlock)
+                val blocked = shutterInput?.takeIf { settings.cameraPhoto }?.let(::shutterBlock) ?: instaUnavailable()
                 when {
                     blocked != null -> finish(TargetDelivery.failed(blocked))
                     insta360.busy -> finish(TargetDelivery.failed("The Insta360 X4 is busy."))
@@ -2402,6 +2511,15 @@ class BridgeService : Service() {
                         }
                     }
                 }
+            }
+        } else if (sonyTarget != null) {
+            TakeMacroRunner.Step("Sony Wi-Fi camera", settings.camera, cancel = {
+                sonyWifi.cancelCapture(owner = cameraWrite)
+            }) { deadline, finish ->
+                val blocked = shutterInput?.takeIf { settings.cameraPhoto }?.let(::shutterBlock)
+                val unavailable = blocked ?: sonyUnavailable()
+                if (unavailable != null) finish(TargetDelivery.failed(unavailable))
+                else sonyWifi.captureRoutine(sonyTarget, checkNotNull(sonyCapture), cameraWrite, deadline, finish)
             }
         } else if (settings.cameraEnabled) {
             val send = when (settings.shootingMode) {
@@ -2723,11 +2841,13 @@ class BridgeService : Service() {
         casioPhoneActions = null
         if (receivedAtNanos <= casioAcceptAfter || inputIdentificationActive || learningRemote || controlInputsPaused) return
         val actions = buildMap {
-            prepareCasioPhoneAction(casioCnctAction.command, cnctValue)?.let { put(WatchButton.LOWER_LEFT, it) }
-            prepareCasioPhoneAction(casioShortAction.command, casioShortRoutine?.id)?.let { put(WatchButton.LOWER_RIGHT, it) }
-            casioFindRoutine?.let { routine ->
-                prepareCasioPhoneAction(CnctCommand.SavedRoutine, routine.id)?.let { put(WatchButton.FIND_PHONE, it) }
+            for ((button, slot) in listOf(
+                WatchButton.LOWER_LEFT to casioHoldSlot(find = false),
+                WatchButton.FIND_PHONE to casioHoldSlot(find = true),
+            )) {
+                prepareCasioPhoneAction(casioHoldAction(slot).command, casioHoldValue(slot))?.let { put(button, it) }
             }
+            prepareCasioPhoneAction(casioShortAction.command, casioShortRoutine?.id)?.let { put(WatchButton.LOWER_RIGHT, it) }
         }
         if (actions.isNotEmpty()) casioPhoneActions = CasioPhoneActions(receivedAtNanos, actions)
     }
@@ -2747,29 +2867,20 @@ class BridgeService : Service() {
     }
 
     private fun isIndependentCasioRideHighlight(button: WatchButton): Boolean {
-        val command = when (button) {
-            WatchButton.LOWER_LEFT -> casioCnctAction.command
-            WatchButton.LOWER_RIGHT -> casioShortAction.command
+        val slot = when (button) {
+            WatchButton.LOWER_LEFT -> casioHoldSlot(find = false)
+            WatchButton.FIND_PHONE -> casioHoldSlot(find = true)
             else -> null
         }
+        val command = if (slot != null) casioHoldAction(slot).command else casioShortAction.command
         if (command is CnctCommand.Session) return true
-        val routine = when {
-            button == WatchButton.FIND_PHONE -> casioFindRoutine
-            command is CnctCommand.Macro -> command.take.routine
-            command == CnctCommand.SavedRoutine -> if (button == WatchButton.LOWER_LEFT) findRoutine(cnctValue) else casioShortRoutine
-            else -> null
-        } ?: return false
+        val routine = (if (slot != null) casioHoldRoutine(slot) else casioShortRoutine) ?: return false
         val settings = takeMacroSettings(routine)
         return settings.condition in setOf(RoutineCondition.ALWAYS, RoutineCondition.RIDE_ACTIVE) &&
             settings.rideHighlight && settings.order.none { it != RoutineStepKind.RIDE && settings.includes(it) }
     }
 
-    private fun acceptCasioGesture(physical: WatchButton, receivedAtNanos: Long) {
-        val button = if (casioHoldsSwapped) when (physical) {
-            WatchButton.FIND_PHONE -> WatchButton.LOWER_LEFT
-            WatchButton.LOWER_LEFT -> WatchButton.FIND_PHONE
-            else -> physical
-        } else physical
+    private fun acceptCasioGesture(button: WatchButton, receivedAtNanos: Long) {
         val preparedPhone = casioPhoneActions?.takeIf { it.receivedAtNanos == receivedAtNanos }?.actions?.get(button)
         casioPhoneActions = null
         if (!active || !hasPermissions() || !cameraOwnership.bridgeActionsAllowed ||
@@ -2781,7 +2892,7 @@ class BridgeService : Service() {
             log("Casio lower-right short press scan_to_read_ms=$scanToReadMs")
         }
         if (inputIdentificationActive) {
-            val gesture = when (physical) {
+            val gesture = when (button) {
                 WatchButton.LOWER_LEFT -> IdentifiedControl.Watch.CNCT
                 WatchButton.FIND_PHONE -> IdentifiedControl.Watch.FIND
                 WatchButton.LOWER_RIGHT -> IdentifiedControl.Watch.SHORT_PRESS
@@ -2792,15 +2903,12 @@ class BridgeService : Service() {
         }
         if (learningRemote) {
             when (button) {
-                WatchButton.LOWER_LEFT -> {
-                    val assignment = casioCnctAction
-                    val target = casioCnctDestination ?: when (assignment.command) {
-                        is CnctCommand.Session -> "Ride session"
-                        else -> assignment.group?.label.orEmpty()
-                    }
-                    showLearnedInput("Casio · CNCT hold", assignment.label, target)
+                WatchButton.LOWER_LEFT, WatchButton.FIND_PHONE -> {
+                    val find = button == WatchButton.FIND_PHONE
+                    val slot = casioHoldSlot(find)
+                    val input = if (find) "Casio FIND hold" else "Casio CNCT hold"
+                    showLearnedInput(input, casioHoldSummary(slot), casioHoldDestination(slot).orEmpty())
                 }
-                WatchButton.FIND_PHONE -> showLearnedInput("Casio · FIND hold", casioFindAction.label, casioFindDestination)
                 WatchButton.LOWER_RIGHT -> {
                     val command = casioShortAction.command
                     val target = casioShortDestination ?: when (command) {
@@ -2818,17 +2926,16 @@ class BridgeService : Service() {
         }
         casioReceipt++
         when (button) {
-            WatchButton.LOWER_LEFT -> dispatchCasioCommand(if (casioHoldsSwapped) "Casio FIND hold" else "Casio CNCT hold",
-                casioCnctAction.command, cnctValue, receivedAtNanos, casioCnctCameraTarget, preparedPhone)
-            WatchButton.FIND_PHONE -> {
-                val routine = casioFindRoutine
-                if (routine != null) dispatchCasioCommand(if (casioHoldsSwapped) "Casio CNCT hold" else "Casio FIND hold",
-                    CnctCommand.SavedRoutine, routine.id, receivedAtNanos, null, preparedPhone)
-                else switchProfileFromCasio()
+            WatchButton.LOWER_LEFT, WatchButton.FIND_PHONE -> {
+                val find = button == WatchButton.FIND_PHONE
+                val slot = casioHoldSlot(find)
+                val input = if (find) "Casio FIND hold" else "Casio CNCT hold"
+                dispatchCasioCommand(button, input, casioHoldAction(slot).command, casioHoldValue(slot),
+                    receivedAtNanos, casioHoldTarget(slot), preparedPhone)
             }
             WatchButton.LOWER_RIGHT -> casioShortAction.command?.let { command ->
                 val input = "Casio lower-right short press"
-                dispatchCasioCommand(input, command, casioShortRoutine?.id, receivedAtNanos, casioShortCameraTarget, preparedPhone)
+                dispatchCasioCommand(button, input, command, casioShortRoutine?.id, receivedAtNanos, casioShortCameraTarget, preparedPhone)
             }
             else -> Unit
         }
@@ -2906,7 +3013,7 @@ class BridgeService : Service() {
     }
 
     private fun dispatchCasioCommand(
-        input: String, command: CnctCommand, value: String?, receivedAtNanos: Long, cameraTarget: String?,
+        button: WatchButton, input: String, command: CnctCommand, value: String?, receivedAtNanos: Long, cameraTarget: String?,
         preparedPhone: (() -> TargetDelivery)?,
     ) {
         lastButton = input
@@ -2916,11 +3023,15 @@ class BridgeService : Service() {
             dispatchPinnedCasioCamera(input, receivedAtNanos, cameraTarget, mapping,
                 modeAware = command == CnctCommand.Shutter)
         } else when (command) {
-            CnctCommand.WatchReady -> "Watch ready · CNCT received"
+            CnctCommand.NextTarget, CnctCommand.NextProfile -> {
+                switchProfileFromCasio(input, command)
+                return
+            }
+            CnctCommand.WatchReady -> "Watch ready · $input received"
             CnctCommand.Shazam -> cnctShortcuts.launchShazam(cnctMainActivityVisible, ::playMappingSound)
             is CnctCommand.Shortcut -> value?.let(command::normalize)?.let {
-                cnctShortcuts.run(command, it, cnctMainActivityVisible, receivedAtNanos, ::playMappingSound)
-            } ?: "Configure this CNCT shortcut in Remote."
+                cnctShortcuts.run(button, command, it, cnctMainActivityVisible, receivedAtNanos, ::playMappingSound)
+            } ?: "Configure this watch shortcut in Remote."
             is CnctCommand.PhoneMedia -> {
                 val delivery = sendPhone()
                 recordBleMediaTiming("Casio", "phone", receivedAtNanos, command.action, delivery)
@@ -2938,7 +3049,7 @@ class BridgeService : Service() {
                 }
             }
             is CnctCommand.Macro -> runTakeMacro(command.take.routine, receivedAtNanos, confirmMapping = true,
-                preparedPhone = sendPhone, shutterInput = ShutterInput.CASIO) ?: "${command.take.label} · CNCT received"
+                preparedPhone = sendPhone, shutterInput = ShutterInput.CASIO) ?: "${command.take.label} · $input received"
             CnctCommand.SavedRoutine -> findRoutine(value)?.let { routine ->
                 runTakeMacro(routine, receivedAtNanos, confirmMapping = true, preparedPhone = sendPhone,
                     shutterInput = ShutterInput.CASIO) ?: "${routineName(routine)} · Routine started"
@@ -3031,15 +3142,15 @@ class BridgeService : Service() {
         }
     }
 
-    private fun switchProfileFromCasio() {
-        val result = when (casioFindAction) {
-            CasioFindAction.NEXT_TARGET -> {
+    private fun switchProfileFromCasio(input: String, command: CnctCommand) {
+        val result = when (command) {
+            CnctCommand.NextTarget -> {
                 val target = remoteProfile.casioFindTarget()
                 selectRemoteProfile(target)
                 if (remoteProfile == target) playMappingSound()
                 if (remoteProfile == target) "Switched to ${target.label()}" else remoteFeedback
             }
-            CasioFindAction.NEXT_PROFILE -> {
+            CnctCommand.NextProfile -> {
                 val target = namedProfiles.next
                 if (target == null) "Create another named profile first."
                 else {
@@ -3048,9 +3159,9 @@ class BridgeService : Service() {
                     if (activeRemoteProfile == target) "Switched to ${target.name}" else remoteFeedback
                 }
             }
-            CasioFindAction.ROUTINE, CasioFindAction.UNASSIGNED -> return
+            else -> return
         }
-        lastButton = if (casioHoldsSwapped) "Casio CNCT hold" else "Casio FIND hold"
+        lastButton = input
         casioFeedback = result
         log("$lastButton · $result")
     }

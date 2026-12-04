@@ -8,6 +8,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NamedRemoteProfilesTest {
+    @Test fun interchangeableHoldsRoundTripAndRemovePrivateShortcutValues() {
+        val settings = mapOf(
+            "casio_cnct_action" to "NEXT_PROFILE",
+            "casio_find_hold_action" to "START_TIMER",
+            "casio_find_routine" to "30",
+            "casio_holds_swapped" to true,
+        )
+        val encoded = PortableRemoteProfile.encode("Watch", settings)
+        assertTrue(encoded.decodeToString().contains("opengrip-profile-20"))
+        assertEquals(settings, PortableRemoteProfile.decode(encoded.inputStream()).settings)
+
+        val privateSettings = settings + mapOf(
+            "casio_find_hold_action" to "CALL_CONTACT",
+            "casio_find_routine" to "+12025550123",
+            "casio_find_action" to "NEXT_TARGET",
+        )
+        val redacted = PortableRemoteProfile.encode("Watch", privateSettings)
+        assertFalse(redacted.decodeToString().contains("12025550123"))
+        assertEquals(settings - "casio_find_routine" + ("casio_find_hold_action" to "CALL_CONTACT"),
+            PortableRemoteProfile.decode(redacted.inputStream()).settings)
+    }
+
     @Test fun sharedRoutineAcrossTwoRemotesTransfersWithItsPolicy() {
         val settings = mapOf("share_routines_across_remotes" to true,
             "casio_cnct_action" to "RUN_ROUTINE", "casio_cnct_value" to "START",
@@ -492,7 +514,7 @@ class NamedRemoteProfilesTest {
             .commit()
         val file = profiles.exportActive()
         assertFalse(file.decodeToString().contains("PRIVATE"))
-        assertTrue(file.decodeToString().contains("format=opengrip-profile-13"))
+        assertTrue(file.decodeToString().contains("format=opengrip-profile-21"))
         val imported = checkNotNull(profiles.importProfile(PortableRemoteProfile.decode(file.inputStream())))
         assertEquals("Default (2)", imported.name)
         assertEquals("Default", profiles.active.name)
@@ -503,26 +525,32 @@ class NamedRemoteProfilesTest {
             "take_START_tasker_enabled" to true,
             "take_START_wake_enabled" to true,
             "take_START_camera_target" to "reassign",
+            "casio_cnct_action" to "OPEN_WEBSITE",
             PortableRemoteProfile.DESKTOP_REASSIGN to true,
             "take_START_steps" to "RIDE,OBS,PHONE,CAMERA"), profiles.settings.all)
     }
 
-    @Test fun savedDialerNumberIsExcludedInBothDirections() {
-        for (action in listOf("OPEN_DIALER", "CALL_CONTACT", "SOS_TEXT")) {
-            val settings = mapOf("MOVIE" to "START_RECORDING",
-                "casio_cnct_action" to action, "casio_cnct_value" to "+12025550123")
-            val exported = PortableRemoteProfile.encode("Studio", settings).decodeToString()
-            assertFalse(exported.contains(action))
-            assertFalse(exported.contains("12025550123"))
-            val input = """
-                format=opengrip-profile-1
-                name=Studio
-                casio_cnct_action=$action
-                casio_cnct_value=+12025550123
-                MOVIE=START_RECORDING
-            """.trimIndent()
-            assertEquals(mapOf("MOVIE" to "START_RECORDING"),
-                PortableRemoteProfile.decode(input.byteInputStream()).settings)
+    @Test fun privateCasioDestinationsAreExcludedBothWaysWhileTheActionSurvives() {
+        val actions = mapOf("OPEN_DIALER" to "+12025550123", "CALL_CONTACT" to "+12025550123",
+            "SOS_TEXT" to "+12025550123", "OPEN_WEBSITE" to "https://example.com/PRIVATE_TOKEN")
+        for (slot in app.gripbridge.core.CasioHoldSlot.entries) {
+            for ((action, privateValue) in actions) {
+                val settings = mapOf("MOVIE" to "START_RECORDING", slot.actionKey to action)
+                val exported = PortableRemoteProfile.encode("Studio", settings + (slot.valueKey to privateValue))
+                val text = exported.decodeToString()
+                assertTrue(text.contains("format=opengrip-profile-21"))
+                assertFalse(text.contains("12025550123"))
+                assertFalse(text.contains("PRIVATE_TOKEN"))
+                assertEquals(settings, PortableRemoteProfile.decode(exported.inputStream()).settings)
+                val input = """
+                    format=opengrip-profile-20
+                    name=Studio
+                    ${slot.actionKey}=$action
+                    ${slot.valueKey}=$privateValue
+                    MOVIE=START_RECORDING
+                """.trimIndent()
+                assertEquals(settings, PortableRemoteProfile.decode(input.byteInputStream()).settings)
+            }
         }
     }
 

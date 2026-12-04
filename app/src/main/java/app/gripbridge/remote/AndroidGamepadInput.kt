@@ -72,6 +72,9 @@ internal class AndroidGamepadInput(
             ?: keyboardKeys[event.keyCode]?.takeIf {
                 device.externalKeyboard() && event.isFromSource(InputDevice.SOURCE_KEYBOARD)
             }
+            ?: remoteKeyboardKeys[event.keyCode]?.takeIf {
+                device.nonAlphabeticKeyboard() && event.isFromSource(InputDevice.SOURCE_KEYBOARD)
+            }
         if (key == null) {
             if (gamepadEvent && learning && focused && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
                 KeyEvent.isGamepadButton(event.keyCode)) observe("${device.name} · ${KeyEvent.keyCodeToString(event.keyCode)} · Observed")
@@ -146,6 +149,7 @@ internal class AndroidGamepadInput(
                 for ((index, code) in keyCodes.withIndex()) if (present[index]) add(keys.getValue(code))
             }
             if (device.externalKeyboard()) addKeys(keyboardKeys)
+            if (device.nonAlphabeticKeyboard()) addKeys(remoteKeyboardKeys)
             if (device.directionalRemote()) addKeys(directionalKeys)
             if (device.gamepad() != null) {
                 addKeys(buttonKeys)
@@ -163,6 +167,9 @@ internal class AndroidGamepadInput(
 
         private fun InputDevice.externalKeyboard() =
             !isVirtual && isExternal && supportsSource(InputDevice.SOURCE_KEYBOARD)
+
+        private fun InputDevice.nonAlphabeticKeyboard() =
+            externalKeyboard() && keyboardType == InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC
 
         private fun InputDevice.directionalRemote() =
             !isVirtual && isExternal && keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC &&
@@ -209,7 +216,11 @@ internal class AndroidGamepadInput(
             KeyEvent.KEYCODE_VOLUME_UP to PadButton.KEY_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN to PadButton.KEY_VOLUME_DOWN,
             KeyEvent.KEYCODE_VOLUME_MUTE to PadButton.KEY_VOLUME_MUTE,
         )
-        internal val keyboardButtons: List<PadButton> = keyboardKeys.values.toList()
+        private val remoteKeyboardKeys = mapOf(
+            KeyEvent.KEYCODE_ENTER to PadButton.KEY_REMOTE_ENTER,
+            KeyEvent.KEYCODE_SPACE to PadButton.KEY_REMOTE_SPACE,
+        )
+        internal val keyboardButtons: List<PadButton> = keyboardKeys.values + remoteKeyboardKeys.values
         internal val gamepadButtons: List<PadButton> = PadButton.entries.filterNot { it.onScreen || it in keyboardButtons }
         private val observedAxes = listOf(MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z,
             MotionEvent.AXIS_RZ, MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER,

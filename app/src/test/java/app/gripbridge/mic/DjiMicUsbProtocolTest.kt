@@ -121,6 +121,40 @@ class DjiMicUsbProtocolTest {
         }
     }
 
+    @Test fun readbackStopsWhenUsbAccessEndsBeforeTheDetachCallback() {
+        val parser = DjiMicUsbProtocol.Reader()
+        parser.accept(identity)
+        val receiver = checkNotNull(parser.identity)
+        var available = true
+        var reads = 0
+        var writes = 0
+        val result = exchangeMicStatus(
+            DjiMicUsb.Change(receiver, enabled = true), deadline = 3_000L, now = { 0L },
+            available = { available },
+            read = { buffer, _ ->
+                val frame = when (++reads) {
+                    1 -> identity + disabled
+                    2 -> {
+                        available = false
+                        enabled.copyOfRange(0, 35)
+                    }
+                    else -> error("Readback must stop as soon as USB access ends.")
+                }
+                frame.copyInto(buffer)
+                frame.size
+            },
+            write = { request, _ ->
+                writes++
+                request.size
+            },
+        )
+        assertEquals(2, reads)
+        assertEquals(1, writes)
+        assertFalse(result.confirmed)
+        assertTrue(result.unconfirmed)
+        assertTrue(result.message.contains("connection changed after sending"))
+    }
+
     @Test fun readbackRejectsAFrameReturnedAfterTheRequestDeadline() {
         val reader = DjiMicUsbProtocol.Reader()
         reader.accept(identity)

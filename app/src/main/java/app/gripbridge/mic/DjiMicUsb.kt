@@ -24,7 +24,9 @@ internal class DjiMicUsb(private val manager: UsbManager) {
         DjiMicUsbProtocol.port(it.vendorId, it.productId) != null
     }.sortedBy { it.deviceId }
 
-    fun available(device: UsbDevice) = device in attached() && manager.hasPermission(device)
+    fun available(device: UsbDevice) =
+        DjiMicUsbProtocol.port(device.vendorId, device.productId) != null &&
+            manager.deviceList[device.deviceName] == device && manager.hasPermission(device)
 
     fun read(device: UsbDevice, change: Change? = null, deadline: Long = Long.MAX_VALUE): Result {
         if (!operation.tryLock()) return Result(message = "Another USB microphone request is running.")
@@ -91,7 +93,7 @@ internal fun exchangeMicStatus(
     val isCurrent = change?.isCurrent ?: { true }
     fun linkCurrent() = isCurrent() && available()
     fun readUntil(accept: (DjiMicUsb.Reading) -> Boolean) = readMicStatusUntil(
-        reader, deadline, now, isCurrent, transfer = read, accept = accept,
+        reader, deadline, now, ::linkCurrent, transfer = read, accept = accept,
     )
     val changed = DjiMicUsb.Result(message = "The receiver connection changed. Read status and try again.")
     if (!linkCurrent()) return changed
@@ -108,7 +110,7 @@ internal fun exchangeMicStatus(
     val remaining = (deadline - now()).coerceIn(0L, 500L).toInt()
     if (remaining == 0 || Thread.currentThread().isInterrupted)
         return DjiMicUsb.Result(message = "The microphone request expired before sending.")
-    if (!isCurrent()) return changed
+    if (!linkCurrent()) return changed
     if (write(request, remaining) != request.size)
         return DjiMicUsb.Result(message = "USB write incomplete. Read the receiver again before retrying.", unconfirmed = true)
     reader.beginReadback()

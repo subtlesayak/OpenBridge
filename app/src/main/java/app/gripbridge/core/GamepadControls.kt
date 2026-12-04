@@ -27,7 +27,8 @@ internal enum class PadButton(val label: String) {
     BUTTON_5("Button 5"), BUTTON_6("Button 6"), BUTTON_7("Button 7"), BUTTON_8("Button 8"),
     BUTTON_9("Button 9"), BUTTON_10("Button 10"), BUTTON_11("Button 11"), BUTTON_12("Button 12"),
     BUTTON_13("Button 13"), BUTTON_14("Button 14"), BUTTON_15("Button 15"), BUTTON_16("Button 16"),
-    PHONE_1("Phone button 1"), PHONE_2("Phone button 2"), PHONE_3("Phone button 3"), PHONE_4("Phone button 4");
+    PHONE_1("Phone button 1"), PHONE_2("Phone button 2"), PHONE_3("Phone button 3"), PHONE_4("Phone button 4"),
+    KEY_REMOTE_ENTER("Remote Enter"), KEY_REMOTE_SPACE("Remote Space");
 
     val onScreen get() = this in phoneButtons
 

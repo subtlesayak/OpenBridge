@@ -13,6 +13,7 @@ import app.gripbridge.BridgeControls
 import app.gripbridge.R
 import app.gripbridge.core.CnctCommand
 import app.gripbridge.core.TargetDelivery
+import org.avmedia.gshockapi.io.IO.WatchButton
 
 internal class CasioPhoneShortcuts(private val context: Context) {
     data class App(val packageName: String, val label: String)
@@ -49,8 +50,9 @@ internal class CasioPhoneShortcuts(private val context: Context) {
         return name
     }
 
-    fun run(command: CnctCommand.Shortcut, value: String, visible: Boolean, receivedAtNanos: Long, onSuccess: () -> Unit): String {
-        if (command.handsFree) return CasioHandsFreeService.trigger(command, value, receivedAtNanos, onSuccess)
+    fun run(button: WatchButton, command: CnctCommand.Shortcut, value: String, visible: Boolean,
+            receivedAtNanos: Long, onSuccess: () -> Unit): String {
+        if (command.handsFree) return CasioHandsFreeService.trigger(button, command, value, receivedAtNanos, onSuccess)
         val intent = when (command) {
             CnctCommand.Shortcut.VOICE_NOTE, CnctCommand.Shortcut.CALL_CONTACT, CnctCommand.Shortcut.SOS_TEXT -> null
             CnctCommand.Shortcut.APP -> packages.getLaunchIntentForPackage(value)

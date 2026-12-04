@@ -11,7 +11,9 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
+import android.widget.Toast
 import app.gripbridge.BridgeService
+import app.gripbridge.sony.SONY_CAMERA_PREFIX
 import app.gripbridge.core.MacroStepPolicy
 import app.gripbridge.core.MediaMappingAction
 import app.gripbridge.core.PhoneControl
@@ -139,21 +141,7 @@ internal class RoutineEditor(
         }
     }
 
-    private fun stepSummary(step: RoutineStepKind): String = when (step) {
-        CAMERA -> "Camera · ${cameraAction().label} · ${service.routineCameraLabel(draft.cameraTarget)}"
-        PHONE -> listOfNotNull("Android media · ${draft.phoneAction.label()}",
-            draft.phonePlayer?.takeIf { draft.usesSelectedPhonePlayer }?.let(service::routinePhonePlayerLabel))
-            .joinToString(" · ")
-        DESKTOP -> "Computer media · ${draft.desktopAction.label()}"
-        OBS -> "OBS · ${recordingLabel(draft.recording)}"
-        RIDE -> "Add ride highlight"
-        MIC -> "USB microphone · ${draft.micPreset.label}"
-        TASKER -> draft.taskerTask?.let { "Tasker · $it" } ?: "Tasker"
-        WAKE -> "Wake computer"
-        PHONE_CONTROL -> service.phoneControlLabel(draft)
-    }.let { summary ->
-        service.routineStepReassignment(draft, step)?.let { "$summary · $it" } ?: summary
-    }
+    private fun stepSummary(step: RoutineStepKind) = service.routineStepPreview(draft, step)
 
     private fun recordingLabel(start: Boolean) = if (start) "Start recording" else "Stop recording"
 
@@ -312,6 +300,10 @@ internal class RoutineEditor(
                     if (usingPreset && (preset == null || !isX4Target(cameraTarget))) {
                         status.text = if (preset == null) "Read the X4 settings and choose at least one option."
                             else "Choose the connected X4 to reassign this preset."
+                        null
+                    } else if (cameraTarget?.startsWith(SONY_CAMERA_PREFIX) == true && selected.mode != null) {
+                        Toast.makeText(activity, "Choose photo, start recording, or stop recording for this Sony camera.",
+                            Toast.LENGTH_LONG).show()
                         null
                     } else {
                         draft.copy(cameraEnabled = true, camera = policy, cameraTarget = cameraTarget,

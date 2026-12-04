@@ -50,18 +50,24 @@ class GadgetbridgeRefreshProbe {
             override fun onServiceDisconnected(name: ComponentName) = Unit
         }
         val playback = LinkedBlockingQueue<Unit>()
+        val nextTrack = LinkedBlockingQueue<Unit>()
         val session = MediaSession(app, "Gadgetbridge routine fixture")
         check(app.bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE))
         try {
             check(bound.await(10, TimeUnit.SECONDS))
             session.setCallback(object : MediaSession.Callback() {
                 override fun onSkipToPrevious() { playback.add(Unit) }
+                override fun onSkipToNext() { nextTrack.add(Unit) }
             }, Handler(Looper.getMainLooper()))
-            session.setPlaybackState(PlaybackState.Builder().setActions(PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+            session.setPlaybackState(PlaybackState.Builder().setActions(
+                PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SKIP_TO_NEXT)
                 .setState(PlaybackState.STATE_PAUSED, 0L, 0f).build())
             session.isActive = true
             waitFor { app.packageName in bridge.mediaTargets() && activity.hasWindowFocus() }
             val routine = RoutineRef(UUID.randomUUID().toString())
+            val otherRoutine = RoutineRef(UUID.randomUUID().toString())
+            lateinit var watchProfile: NamedRemoteProfiles.Profile
+            lateinit var otherProfile: NamedRemoteProfiles.Profile
             runner.runOnMainSync {
                 check(bridge.createNamedRemoteProfile("Watch fixture ${routine.id.take(8)}") == null)
                 check(bridge.saveTakeMacroSettings(routine, TakeMacroSettings(name = "Previous song",
@@ -70,6 +76,14 @@ class GadgetbridgeRefreshProbe {
                 bridge.setGadgetbridgeEnabled(true)
                 check(bridge.setGadgetbridgeRoutine(GadgetbridgeGesture.SINGLE, routine))
                 check(bridge.setGamepadAction(PadButton.PHONE_1, PadAction.RUN_ROUTINE, routine))
+                watchProfile = bridge.activeRemoteProfile
+                check(bridge.createNamedRemoteProfile("Next track fixture ${otherRoutine.id.take(8)}") == null)
+                otherProfile = bridge.activeRemoteProfile
+                check(bridge.saveTakeMacroSettings(otherRoutine, TakeMacroSettings(name = "Next song",
+                    cameraEnabled = false, phoneAction = MediaMappingAction.NEXT_TRACK,
+                    phonePlayer = app.packageName)))
+                check(bridge.setGadgetbridgeRoutine(GadgetbridgeGesture.SINGLE, otherRoutine))
+                bridge.selectNamedRemoteProfile(watchProfile)
                 activity.startService(Intent(serviceIntent).setAction("START").putExtra("sonyName", false))
             }
             waitFor { bridge.active && bridge.remoteActionsArmed && bridge.gadgetbridgeListening }
@@ -85,11 +99,11 @@ class GadgetbridgeRefreshProbe {
             }
             check(playback.poll(500, TimeUnit.MILLISECONDS) == null) { "The phone button test ran the mapped media step." }
             runner.runOnMainSync {
-                val watchProfile = bridge.activeRemoteProfile
                 bridge.selectNamedRemoteProfile(bridge.savedRemoteProfiles.first())
                 check(bridge.activeRemoteProfile != watchProfile)
                 check(bridge.inputIdentificationActive)
                 check(bridge.identifiedControl == null && bridge.inputIdentificationFeedback.isEmpty())
+                check(bridge.lastGadgetbridgeGesture == null)
                 bridge.selectNamedRemoteProfile(watchProfile)
                 bridge.pressPhoneButton(PadButton.PHONE_1)
                 check(bridge.inputIdentificationFeedback == "1. Phone · Phone button 1 · Press")
@@ -106,6 +120,14 @@ class GadgetbridgeRefreshProbe {
             check(playback.poll(4, TimeUnit.SECONDS) != null) { "Locked gesture did not run the media step." }
             check(playback.poll(500, TimeUnit.MILLISECONDS) == null)
             waitFor { bridge.takeMacroFeedback.contains("Sent") }
+            runner.runOnMainSync {
+                bridge.selectNamedRemoteProfile(otherProfile)
+                check(bridge.activeRemoteProfile == otherProfile && bridge.lastGadgetbridgeGesture == null)
+            }
+            check(playback.poll(350, TimeUnit.MILLISECONDS) == null && nextTrack.isEmpty())
+            sendFromFixture(checkNotNull(bridge.gadgetbridgeAction), 1)
+            check(nextTrack.poll(4, TimeUnit.SECONDS) != null) { "Locked gesture did not use the new profile." }
+            check(nextTrack.poll(500, TimeUnit.MILLISECONDS) == null && playback.isEmpty())
             checkDuplicateAfterRefresh()
             check(lock.isKeyguardLocked)
         } finally {

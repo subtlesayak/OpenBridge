@@ -5,6 +5,8 @@ internal enum class CnctGroup(val label: String) {
 }
 
 internal sealed interface CnctCommand {
+    data object NextTarget : CnctCommand
+    data object NextProfile : CnctCommand
     data object WatchReady : CnctCommand
     data object Shazam : CnctCommand
     data object Shutter : CnctCommand
@@ -17,6 +19,7 @@ internal sealed interface CnctCommand {
         VOICE_NOTE("Start or stop a voice note", true), CALL_CONTACT("Call a contact", true), SOS_TEXT("Send SOS text", true);
 
         val privateNumber get() = this in setOf(DIAL, CALL_CONTACT, SOS_TEXT)
+        val requiresLocalDestination get() = privateNumber || this == WEBSITE
 
         fun normalize(value: String): String? = when (this) {
             APP -> value.trim().takeIf { it.matches(Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")) }
@@ -85,6 +88,8 @@ internal enum class CasioCnctAction(val group: CnctGroup?, val label: String, va
     DESKTOP_PLAY_PAUSE(CnctGroup.DESKTOP, "Play or pause", CnctCommand.DesktopMedia(MediaMappingAction.PLAY_PAUSE)),
     DESKTOP_NEXT_TRACK(CnctGroup.DESKTOP, "Next track", CnctCommand.DesktopMedia(MediaMappingAction.NEXT_TRACK)),
 
+    NEXT_TARGET(CnctGroup.OPENGRIP, "Switch control target", CnctCommand.NextTarget),
+    NEXT_PROFILE(CnctGroup.OPENGRIP, "Next named profile", CnctCommand.NextProfile),
     RUN_COMBINED(CnctGroup.OPENGRIP, "Run configured Combined actions", CnctCommand.Combined),
     RIDE_HIGHLIGHT(CnctGroup.OPENGRIP, SessionAction.ADD_HIGHLIGHT.label, CnctCommand.Session(SessionAction.ADD_HIGHLIGHT)),
     START_TAKE(CnctGroup.OPENGRIP, TakeMacro.START.label, CnctCommand.Macro(TakeMacro.START)),
@@ -137,5 +142,25 @@ internal enum class CasioFindAction(val label: String, val description: String) 
     companion object {
         fun fromPreference(value: String?, legacySwitch: Boolean): CasioFindAction =
             entries.firstOrNull { it.name == value } ?: if (legacySwitch) NEXT_TARGET else UNASSIGNED
+    }
+}
+
+// Keep the original slots for older profiles, including profiles that swapped their physical holds.
+internal enum class CasioHoldSlot(val actionKey: String, val valueKey: String, val cameraKey: String) {
+    CNCT("casio_cnct_action", "casio_cnct_value", CasioCnctAction.CAMERA_TARGET_KEY),
+    FIND("casio_find_hold_action", "casio_find_routine", "casio_find_hold_camera_target");
+
+    fun action(saved: String?, legacy: CasioFindAction): CasioCnctAction {
+        if (this == CNCT || saved != null) return CasioCnctAction.fromPreference(saved)
+        return when (legacy) {
+            CasioFindAction.NEXT_TARGET -> CasioCnctAction.NEXT_TARGET
+            CasioFindAction.NEXT_PROFILE -> CasioCnctAction.NEXT_PROFILE
+            CasioFindAction.ROUTINE -> CasioCnctAction.RUN_ROUTINE
+            CasioFindAction.UNASSIGNED -> CasioCnctAction.WATCH_READY
+        }
+    }
+
+    companion object {
+        fun forGesture(find: Boolean, legacySwapped: Boolean) = if (find != legacySwapped) FIND else CNCT
     }
 }

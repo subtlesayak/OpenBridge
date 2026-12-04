@@ -22,7 +22,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import app.gripbridge.BridgeService
 import app.gripbridge.BridgeService.IdentifiedControl
 import app.gripbridge.core.CasioCnctAction
-import app.gripbridge.core.CasioFindAction
 import app.gripbridge.core.CasioShortAction
 import app.gripbridge.core.CnctGroup
 import app.gripbridge.core.CnctCommand
@@ -48,6 +47,7 @@ import app.gripbridge.core.bankRoutineKey
 import app.gripbridge.core.sonyRoutineKey
 import app.gripbridge.core.TakeMacro
 import app.gripbridge.core.RoutineRef
+import org.avmedia.gshockapi.io.IO.WatchButton
 import app.gripbridge.core.RoutineStepKind
 import app.gripbridge.core.label
 import app.gripbridge.ui.PairedDeviceChoice
@@ -55,6 +55,7 @@ import app.gripbridge.ui.UiKit
 import app.gripbridge.ui.setPairedDeviceChoices
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.time.Duration
+import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.util.UUID
 
@@ -183,7 +184,7 @@ internal class RemoteProfilePanel(
     private fun editCasioShort() {
         val service = connectedService() ?: return
         val profile = service.activeRemoteProfile
-        choose("Casio lower-right short press", CasioShortAction.entries, service.casioShortAction, CasioShortAction::label) { action ->
+        choose("Casio lower-right short press", service.casioShortActions(), service.casioShortAction, CasioShortAction::label) { action ->
             if (connectedService() !== service || service.activeRemoteProfile != profile) return@choose
             fun save(routine: RoutineRef? = null, target: String? = null) {
                 if (connectedService() !== service || service.activeRemoteProfile != profile) return
@@ -203,39 +204,7 @@ internal class RemoteProfilePanel(
             }
         }
     }
-    private fun editCasioHold(find: Boolean) {
-        val service = connectedService() ?: return
-        val title = if (find) "Casio FIND hold" else "Casio CNCT hold"
-        if (find != service.casioHoldsSwapped) editCasioFind(title) else editCnct(title)
-    }
-
-    private fun editCasioFind(title: String) {
-        val service = connectedService() ?: return
-        val profile = service.activeRemoteProfile
-        MaterialAlertDialogBuilder(activity).setTitle(title)
-            .setSingleChoiceItems(CasioFindAction.entries.map { it.description }.toTypedArray(),
-                CasioFindAction.entries.indexOf(service.casioFindAction)) { dialog, index ->
-                dialog.dismiss()
-                if (service.activeRemoteProfile == profile) {
-                    val action = CasioFindAction.entries[index]
-                    if (action == CasioFindAction.ROUTINE) {
-                        chooseRoutine(service, "casio_find_routine", service.casioFindRoutine) {
-                            service.setCasioFindAction(action, it)
-                            render(service)
-                        }
-                    } else {
-                        service.setCasioFindAction(action)
-                        render(service)
-                    }
-                }
-            }
-            .setNeutralButton("About FIND") { _, _ ->
-                MaterialAlertDialogBuilder(activity).setTitle("About FIND")
-                    .setMessage("FIND uses this profile’s assignment. Set the same action in each profile you want to cycle from. If FIND rings the phone, check whether Smart Sync is still handling the watch.")
-                    .setPositiveButton("Close", null).show()
-            }.setNegativeButton("Cancel", null).show()
-    }
-    private var pendingHandsFree: Pair<Any, CnctCommand.Shortcut>? = null
+    private var pendingHandsFree: Pair<Any, WatchButton>? = null
     private val handsFreePermissions = activity.registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -247,23 +216,26 @@ internal class RemoteProfilePanel(
         }
     }
 
-    private fun toggleCasioHandsFree() {
+    private fun toggleCasioHandsFree(find: Boolean) {
         val service = connectedService() ?: return
         if (CasioHandsFreeService.armed) {
             CasioHandsFreeService.disarm(activity)
             render(service)
             return
         }
-        val command = service.casioCnctAction.command as? CnctCommand.Shortcut ?: return
+        val slot = service.casioHoldSlot(find)
+        val gesture = if (find) "FIND" else "CNCT"
+        val button = if (find) WatchButton.FIND_PHONE else WatchButton.LOWER_LEFT
+        val command = service.casioHoldAction(slot).command as? CnctCommand.Shortcut ?: return
         if (!service.active || service.casioWatchAddress == null) {
             showHandsFreeMessage("Choose a paired Casio and turn on the bridge before arming.")
             return
         }
-        val recipient = service.cnctValue?.takeLast(4)?.let { "the number ending in $it" }
+        val recipient = service.casioHoldValue(slot)?.takeLast(4)?.let { "the number ending in $it" }
         val explanation = when (command) {
-            CnctCommand.Shortcut.VOICE_NOTE -> "Hold CNCT to start a voice note. Hold it again to save in Music/OpenBridge. The microphone starts after the watch gesture."
-            CnctCommand.Shortcut.CALL_CONTACT -> "Holding CNCT will ask Android to call ${recipient ?: "the saved number"} directly, including when the screen is off."
-            CnctCommand.Shortcut.SOS_TEXT -> "Holding CNCT will text ${recipient ?: "the saved number"} without a confirmation tap. It includes a recent location when available."
+            CnctCommand.Shortcut.VOICE_NOTE -> "Hold $gesture to start a voice note. Hold it again to save in Music/OpenBridge. The microphone starts after the watch gesture."
+            CnctCommand.Shortcut.CALL_CONTACT -> "Holding $gesture will ask Android to call ${recipient ?: "the saved number"} directly, including when the screen is off."
+            CnctCommand.Shortcut.SOS_TEXT -> "Holding $gesture will text ${recipient ?: "the saved number"} without a confirmation tap. It includes a recent location when available."
             else -> return
         }
         val armContext = service.casioHandsFreeContext
@@ -272,17 +244,19 @@ internal class RemoteProfilePanel(
             .setPositiveButton("Arm") { _, _ ->
                 if (connectedService() !== service || armContext !== service.casioHandsFreeContext) return@setPositiveButton
                 val permissions = CasioHandsFreeService.missingPermissions(activity, command)
-                if (permissions.isEmpty()) armCasioHandsFree(service, command)
+                if (permissions.isEmpty()) armCasioHandsFree(service, button)
                 else {
-                    pendingHandsFree = armContext to command
+                    pendingHandsFree = armContext to button
                     handsFreePermissions.launch(permissions)
                 }
             }
             .setNegativeButton("Cancel", null).show()
     }
 
-    private fun armCasioHandsFree(service: BridgeService, command: CnctCommand.Shortcut) {
-        val value = service.cnctValue?.let(command::normalize)
+    private fun armCasioHandsFree(service: BridgeService, button: WatchButton) {
+        val slot = service.casioHoldSlot(button == WatchButton.FIND_PHONE)
+        val command = service.casioHoldAction(slot).command as? CnctCommand.Shortcut ?: return
+        val value = service.casioHoldValue(slot)?.let(command::normalize)
         if (!service.active || service.casioWatchAddress == null || value == null) {
             showHandsFreeMessage("Start the bridge, choose a Casio, and configure the shortcut first.")
             return
@@ -293,7 +267,7 @@ internal class RemoteProfilePanel(
                 else "Allow the requested permissions to arm this action.")
             return
         }
-        CasioHandsFreeService.arm(activity, command, value)?.let(::showHandsFreeMessage)
+        CasioHandsFreeService.arm(activity, button, command, value)?.let(::showHandsFreeMessage)
         render(service)
     }
 
@@ -503,11 +477,10 @@ internal class RemoteProfilePanel(
 
         val casioStatus = when {
             service.casioWatchAddress == null -> "No watch selected"
-            !service.active -> "Saved watch · Bridge off"
-            else -> service.casioListenerState
+            else -> "Selected watch · ${service.casioListenerState}"
         }
-        val find = service.casioFindDestination.ifBlank { service.casioFindAction.label }
-        val (cnctHold, findHold) = if (service.casioHoldsSwapped) find to service.cnctSummary else service.cnctSummary to find
+        val cnctHold = service.casioHoldSummary(service.casioHoldSlot(find = false))
+        val findHold = service.casioHoldSummary(service.casioHoldSlot(find = true))
         mappingPreview.getValue(Input.CASIO).update(
             "$casioStatus\nLower-right press → ${service.casioShortSummary}\n" +
                 "FIND hold → $findHold\nCNCT hold → $cnctHold"
@@ -518,7 +491,7 @@ internal class RemoteProfilePanel(
         val controllerCount = controllerButtons.count { service.gamepadAction(it) != PadAction.UNASSIGNED }
         val available = mapOf(
             Input.SONY to service.sonyGripReady,
-            Input.CASIO to service.casioConnected,
+            Input.CASIO to (service.casioWatchAddress != null),
             Input.CONTROLLER to controllers.isNotEmpty()
         )
         for ((input, ready) in available) {
@@ -672,10 +645,8 @@ internal class RemoteProfilePanel(
             IdentifiedControl.Watch.SHORT_PRESS ->
                 listOfNotNull(service.casioShortSummary, service.casioShortDestination).joinToString(" · ")
             IdentifiedControl.Watch.CNCT, IdentifiedControl.Watch.FIND -> {
-                val isFind = (control == IdentifiedControl.Watch.FIND) != service.casioHoldsSwapped
-                if (isFind) listOf(service.casioFindAction.label, service.casioFindDestination)
-                    .filter(String::isNotBlank).joinToString(" · ")
-                else listOfNotNull(service.cnctSummary, service.casioCnctDestination).joinToString(" · ")
+                val slot = service.casioHoldSlot(find = control == IdentifiedControl.Watch.FIND)
+                listOfNotNull(service.casioHoldSummary(slot), service.casioHoldDestination(slot)).joinToString(" · ")
             }
         }
     }
@@ -702,44 +673,48 @@ internal class RemoteProfilePanel(
     }
 
     @android.annotation.SuppressLint("MissingPermission")
-    private fun editCnct(title: String) {
+    private fun editCasioHold(find: Boolean) {
         val service = connectedService() ?: return
         val profile = service.activeRemoteProfile.id
+        val slot = service.casioHoldSlot(find)
+        val title = if (find) "Casio FIND hold" else "Casio CNCT hold"
+        val selected = service.casioHoldAction(slot)
         fun stillEditing(): Boolean {
             if (connectedService() === service && service.activeRemoteProfile.id == profile) return true
-            Toast.makeText(activity, "The profile changed. Open CNCT in the intended profile and try again.",
+            Toast.makeText(activity, "The profile changed. Open the watch assignment in the intended profile and try again.",
                 Toast.LENGTH_LONG).show()
             return false
         }
         fun save(action: CasioCnctAction, value: String? = null, target: String? = null) {
             if (!stillEditing()) return
-            if (!service.setCasioCnctAction(action, value, target)) {
-                Toast.makeText(activity, service.remoteFeedback.ifBlank { "CNCT assignment is unavailable." },
+            if (!service.setCasioHoldAction(slot, action, value, target)) {
+                Toast.makeText(activity, service.remoteFeedback.ifBlank { "This watch assignment is unavailable." },
                     Toast.LENGTH_SHORT).show()
             }
             render(service)
         }
-        val groups = listOf(null) + CnctGroup.entries
-        choose(title, groups, service.casioCnctAction.group, { it?.label ?: "Watch ready only" }) groupChoice@{ group ->
+        val available = service.casioHoldActions(slot)
+        val groups = listOf(null) + CnctGroup.entries.filter { group -> available.any { it.group == group } }
+        choose(title, groups, selected.group, { it?.label ?: "Unassigned" }) groupChoice@{ group ->
             if (!stillEditing()) return@groupChoice
             if (group == null) {
                 save(CasioCnctAction.WATCH_READY)
             } else {
-                val shared = service.availableSharedActions("casio_cnct_value")
-                val actions = CasioCnctAction.entries.filter {
+                val shared = service.availableSharedActions(slot.valueKey)
+                val actions = available.filter {
                     it.group == group && ((it.command as? CnctCommand.Macro)?.let { macro -> macro.take.routine in shared } != false)
                 }
-                choose("${title} · ${group.label}", actions, service.casioCnctAction,
+                choose("${title} · ${group.label}", actions, selected,
                     { if (it == CasioCnctAction.RUN_ROUTINE) "Choose shared action" else it.label }) actionChoice@{ action ->
                     if (!stillEditing()) return@actionChoice
                     when (val command = action.command) {
-                        CnctCommand.SavedRoutine -> chooseRoutine(service, "casio_cnct_value", service.routines.firstOrNull { it.id == service.cnctValue }) {
+                        CnctCommand.SavedRoutine -> chooseRoutine(service, slot.valueKey, service.casioHoldRoutine(slot)) {
                             save(action, it.id)
                         }
-                        is CnctCommand.Shortcut -> configureShortcut(service, action, command) { value -> save(action, value) }
+                        is CnctCommand.Shortcut -> configureShortcut(service, command, service.casioHoldValue(slot).takeIf { selected == action }) { value -> save(action, value) }
                         CnctCommand.Shazam -> confirmShazam { save(action) }
                         else -> if (command.cameraMapping != null) {
-                            chooseCameraOutput(service.casioCnctCameraChoices(action), service.casioCnctCameraTarget) {
+                            chooseCameraOutput(service.casioCnctCameraChoices(action), service.casioHoldTarget(slot)) {
                                 save(action, target = it)
                             }
                         } else save(action)
@@ -751,7 +726,7 @@ internal class RemoteProfilePanel(
 
     private fun confirmShazam(assign: () -> Unit) {
         MaterialAlertDialogBuilder(activity).setTitle("Identify with Shazam")
-            .setMessage("In Shazam, turn on Shazam on app start. The watch opens Shazam when OpenBridge is visible and the phone is unlocked. Otherwise, tap the watch notification.")
+            .setMessage("In Shazam, turn on Shazam on app start. OpenBridge opens Shazam when OpenBridge is visible and the phone is unlocked. Otherwise, tap the OpenBridge notification.")
             .setPositiveButton("Assign") { _, _ -> assign() }
             .setNegativeButton("Cancel", null).show()
     }
@@ -770,9 +745,8 @@ internal class RemoteProfilePanel(
     }
 
     private fun configureShortcut(
-        service: BridgeService, action: CasioCnctAction, shortcut: CnctCommand.Shortcut, save: (String) -> Unit,
+        service: BridgeService, shortcut: CnctCommand.Shortcut, current: String?, save: (String) -> Unit,
     ) {
-        val current = service.cnctValue.takeIf { service.casioCnctAction == action }
         when (shortcut) {
             CnctCommand.Shortcut.APP -> {
                 val apps = service.cnctApps()
@@ -1169,22 +1143,22 @@ internal class RemoteProfilePanel(
                     "Lower-right press → ${service.casioShortSummary}", service.casioShortDestination,
                 ).joinToString("\n")
                 assignment(shortPress) { editCasioShort() }
-                val find = service.casioFindDestination.ifBlank { service.casioFindAction.label }
-                val cnct = listOfNotNull(service.cnctSummary, service.casioCnctDestination).joinToString("\n")
-                val (cnctHold, findHold) = if (service.casioHoldsSwapped) find to cnct else cnct to find
-                assignment("FIND hold → $findHold") { editCasioHold(true) }
-                assignment("CNCT hold → $cnctHold") { editCasioHold(false) }
-                assignment("Swap CNCT and FIND actions") {
-                    service.setCasioHoldsSwapped(!service.casioHoldsSwapped)
-                    render(service)
-                    showInputMappings(service, input, saved)
+                val holds = listOf(true to "FIND", false to "CNCT")
+                for ((find, gesture) in holds) {
+                    val slot = service.casioHoldSlot(find)
+                    val summary = listOfNotNull(service.casioHoldSummary(slot), service.casioHoldDestination(slot))
+                        .joinToString("\n")
+                    assignment("$gesture hold → $summary") { editCasioHold(find) }
                 }
-                if (service.casioCnctAction == CasioCnctAction.RUN_COMBINED)
+                if (holds.any { service.casioHoldAction(service.casioHoldSlot(it.first)) == CasioCnctAction.RUN_COMBINED })
                     assignment(combinedSummary(service)) { showCombinedConfiguration(service) }
-                if ((service.casioCnctAction.command as? CnctCommand.Shortcut)?.handsFree == true) {
+                for ((find, gesture) in holds) {
+                    val slot = service.casioHoldSlot(find)
+                    val shortcut = service.casioHoldAction(slot).command as? CnctCommand.Shortcut ?: continue
+                    if (!shortcut.handsFree || service.casioHoldValue(slot)?.let(shortcut::normalize) == null) continue
                     ui.add(content, ui.text(CasioHandsFreeService.status, secondary = true), 8)
-                    assignment(if (CasioHandsFreeService.armed) "Disarm CNCT hands-free" else "Arm CNCT hands-free") {
-                        toggleCasioHandsFree()
+                    assignment(if (CasioHandsFreeService.armed) "Disarm Casio hands-free" else "Arm $gesture hands-free") {
+                        toggleCasioHandsFree(find)
                     }
                 }
             }
@@ -1480,8 +1454,14 @@ internal class RemoteProfilePanel(
                 Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_LONG).show()
             render(service)
         }
+        val triggers = buildList {
+            add("Run now")
+            add("Start a countdown")
+            add("Schedule a time")
+            if (service.routineSupportsRecordingTrigger(take)) add("When camera recording changes")
+        }
         MaterialAlertDialogBuilder(activity).setTitle(service.routineName(take))
-            .setItems(arrayOf("Run now", "Start a countdown", "Schedule a time", "When camera recording changes")) { _, choice ->
+            .setItems(triggers.toTypedArray()) { _, choice ->
                 when (choice) {
                     0 -> run()
                     1 -> choose("Start in", listOf(5, 10, 30, 60), null, { "$it seconds" }) { seconds ->
@@ -1513,8 +1493,7 @@ internal class RemoteProfilePanel(
         val initial = ZonedDateTime.now().plusMinutes(1)
         TimePickerDialog(activity, { _, hour, minute ->
             val now = ZonedDateTime.now()
-            val today = now.toLocalDate().atTime(hour, minute).atZone(now.zone)
-            val time = if (today.isAfter(now)) today else today.plusDays(1)
+            val time = nextRoutineClockTime(now, LocalTime.of(hour, minute))
             val day = if (time.toLocalDate() == now.toLocalDate()) "today" else "tomorrow"
             val clock = android.text.format.DateFormat.getTimeFormat(activity)
                 .format(java.util.Date.from(time.toInstant()))

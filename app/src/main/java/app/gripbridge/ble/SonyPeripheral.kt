@@ -84,7 +84,6 @@ class SonyPeripheral(
     fun start(useSonyName: Boolean) {
         if (enabled) return
         check(adapter != null && adapter.isEnabled) { "Bluetooth is off" }
-        check(adapter.bluetoothLeAdvertiser != null) { "BLE peripheral advertising unavailable" }
         enabled = true; generation++; gattReceipts.start(generation); advertisementFailures = 0
         val token = generation
         names.start(useSonyName,onNameReady@{ name ->
@@ -140,8 +139,13 @@ class SonyPeripheral(
     private fun advertise() {
         if (!enabled || !serviceReady || central != null || advertising || activeCallback != null) return
         handler.removeCallbacks(advertiseAgain)
-        val advertiser = adapter?.bluetoothLeAdvertiser ?: run {
-            state("BLE peripheral advertising unavailable", false, false)
+        val advertiser = try { adapter?.bluetoothLeAdvertiser }
+        catch (_: SecurityException) {
+            state("Bluetooth permission required", false, false)
+            return
+        }
+        if (advertiser == null) {
+            advertisingFailed(AdvertiseCallback.ADVERTISE_FAILED_INTERNAL_ERROR)
             return
         }
         val token = generation
@@ -157,18 +161,7 @@ class SonyPeripheral(
             }
             override fun onStartFailure(errorCode: Int) {
                 if (generation != token || activeCallback !== this) return
-                activeCallback = null; advertising = false
-                log("Sony advertiser failed: $errorCode")
-                if (central != null) return
-                val delay = SonyAdvertisement.retryDelayMs(errorCode, advertisementFailures)
-                if (delay == null) {
-                    state("Advertisement failed ($errorCode)", false, false)
-                } else {
-                    advertisementFailures++
-                    state("Sony advertisement unavailable · retrying", false, false)
-                    log("Sony advertiser retry scheduled; delay_ms=$delay")
-                    handler.postDelayed(advertiseAgain, delay)
-                }
+                advertisingFailed(errorCode)
             }
         }
         activeCallback = cb
@@ -176,9 +169,33 @@ class SonyPeripheral(
         val data = AdvertiseData.Builder().addManufacturerData(SonyAdvertisement.COMPANY_ID,manufacturer)
             .addServiceUuid(ParcelUuid(UUID.fromString("00001800-0000-1000-8000-00805f9b34fb"))).build()
         val response = AdvertiseData.Builder().setIncludeDeviceName(true).build()
-        advertiser.startAdvertising(AdvertiseSettings.Builder()
-            .setConnectable(true).setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTimeout(0).build(),data,response,cb)
+        try {
+            advertiser.startAdvertising(AdvertiseSettings.Builder()
+                .setConnectable(true).setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY).setTimeout(0).build(),data,response,cb)
+        } catch (_: IllegalStateException) {
+            advertisingFailed(AdvertiseCallback.ADVERTISE_FAILED_INTERNAL_ERROR)
+        } catch (_: SecurityException) {
+            activeCallback = null
+            state("Bluetooth permission required", false, false)
+        }
     }
+
+    private fun advertisingFailed(errorCode: Int) {
+        activeCallback = null
+        advertising = false
+        log("Sony advertiser failed: $errorCode")
+        if (central != null) return
+        val delay = SonyAdvertisement.retryDelayMs(errorCode, advertisementFailures)
+        if (delay == null) {
+            state("Grip advertising unavailable ($errorCode)", false, false)
+        } else {
+            advertisementFailures++
+            state("Sony advertisement unavailable · retrying", false, false)
+            log("Sony advertiser retry scheduled; delay_ms=$delay")
+            handler.postDelayed(advertiseAgain, delay)
+        }
+    }
+
     private fun stopAdvertising() {
         handler.removeCallbacks(advertiseAgain)
         val callback = activeCallback

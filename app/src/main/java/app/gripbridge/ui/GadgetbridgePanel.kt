@@ -24,7 +24,7 @@ internal class GadgetbridgePanel(
     private val startBridge: () -> Unit,
     private val testGesture: () -> Unit,
 ) {
-    private fun setupStatus(service: BridgeService): String = when {
+    fun setupStatus(service: BridgeService): String = when {
         !service.gadgetbridgeEnabled -> "Off"
         !service.active -> "Turn on the OpenBridge bridge"
         !service.gadgetbridgeListening -> "Compatible Gadgetbridge app required"

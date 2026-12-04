@@ -103,6 +103,25 @@ class TakeMacroRunnerTest {
         assertTrue(runner.summary.contains("Missed · Camera connection changed"))
     }
 
+    @Test fun wifiCountdownIgnoresUnrelatedBluetoothCameraChanges() {
+        var now = 0L
+        var sends = 0
+        val runner = TakeMacroRunner({ now }) {}
+        val step = TakeMacroRunner.Step("Wi-Fi camera", MacroStepPolicy(1)) { _, complete ->
+            sends++
+            complete(TargetDelivery.sent("Sent"))
+        }
+        assertTrue(runner.start("Wi-Fi routine", listOf(step), TakeMacroRunner.Trigger(
+            1000, "Countdown", requiresCamera = true, cameraLink = RoutineCameraLink.WIFI,
+        ) { null }))
+        runner.cameraConnectionChanged(RoutineCameraLink.PRIMARY)
+        runner.cameraConnectionChanged(RoutineCameraLink.SECONDARY)
+        assertTrue(runner.armed)
+        now = 1_000
+        runner.tick()
+        assertEquals(1, sends)
+    }
+
     @Test fun desktopLinkLossMissesAnArmedRoutineButAnExecutingStepOwnsItsFailurePolicy() {
         var time = 0L
         var sends = 0

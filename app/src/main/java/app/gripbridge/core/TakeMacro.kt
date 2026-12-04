@@ -39,7 +39,7 @@ internal enum class RoutineCondition(val label: String) {
     RIDE_ACTIVE("Ride active")
 }
 
-internal enum class RoutineCameraLink { PRIMARY, SECONDARY }
+internal enum class RoutineCameraLink { PRIMARY, SECONDARY, WIFI }
 
 internal enum class ShootingMode(val label: String) {
     PHOTO("Photo"), VIDEO("Video")

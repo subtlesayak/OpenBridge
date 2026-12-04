@@ -84,15 +84,42 @@ class X4OperationProbe {
         check(fixture.requests == listOf("info", "camera.takePicture"))
     }
 
+    @Test fun selectingStandardVideoFromTimelapseRequiresReadbackBeforeRecording() {
+        for (reportedType in listOf("normal", "timelapse")) {
+            val fixture = Fixture(
+                "info" to identity,
+                "camera.getOptions" to """{"results":{"options":{"captureMode":"video"}}}""",
+                "camera.getOptions" to """{"results":{"options":{"_videoType":"timelapse","_videoTypeSupport":["normal","timelapse"]}}}""",
+                "camera.setOptions" to """{"name":"camera.setOptions","state":"done"}""",
+                "camera.getOptions" to """{"results":{"options":{"_videoType":"$reportedType"}}}""",
+                "camera.getOptions" to """{"results":{"options":{"captureMode":"video","_videoType":"normal"}}}""",
+                "camera.startCapture" to """{"name":"camera.startCapture","state":"done"}""",
+            )
+            val result = fixture.operation().deliver(key, "Confirmed") {
+                it.selectStandardMode(ShootingMode.VIDEO)
+                it.checkMode(photo = false)
+                it.capture("camera.startCapture")
+            }
+            val confirmed = reportedType == "normal"
+            check(result.state == if (confirmed) TargetDelivery.State.ACKNOWLEDGED else TargetDelivery.State.UNKNOWN)
+            check(fixture.writes == listOf("""{"_videoType":"normal"}"""))
+            check(fixture.requests.count { it == "camera.startCapture" } == if (confirmed) 1 else 0)
+        }
+    }
+
     private class Fixture(vararg responses: Pair<String, String?>) {
         private val pending = ArrayDeque(responses.toList())
         val requests = mutableListOf<String>()
+        val writes = mutableListOf<String>()
         private val client = OkHttpClient.Builder().retryOnConnectionFailure(false).addInterceptor { chain ->
             val request = chain.request()
             val path = request.url.encodedPath.removePrefix("/osc/")
             val name = if (path == "commands/execute") {
                 val payload = Buffer().apply { checkNotNull(request.body).writeTo(this) }.readUtf8()
-                JSONObject(payload).getString("name")
+                val command = JSONObject(payload)
+                command.getString("name").also {
+                    if (it == "camera.setOptions") writes += command.getJSONObject("parameters").getJSONObject("options").toString()
+                }
             } else path
             requests += name
             val (expected, body) = pending.removeFirst()

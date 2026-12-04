@@ -92,7 +92,7 @@ internal class Insta360Camera(private val connectivity: ConnectivityManager) : A
     fun selectMode(expectedKey: String, mode: ShootingMode, deadline: Long, complete: (TargetDelivery) -> Unit) {
         control(expectedKey, deadline, "Selecting ${mode.label} mode…", "X4 confirmed ${mode.label} mode.", complete) { osc ->
             osc.state()
-            osc.selectMode(mode)
+            osc.selectStandardMode(mode)
         }
     }
 
@@ -222,9 +222,12 @@ internal class Insta360Camera(private val connectivity: ConnectivityManager) : A
             applyOptions(preset.values - X4Option.VIDEO_TYPE)
         }
 
-        private fun applyOptions(values: Map<X4Option, com.google.gson.JsonElement>) {
+        private fun applyOptions(
+            values: Map<X4Option, com.google.gson.JsonElement>,
+            reportedOptions: JsonObject? = null,
+        ) {
             if (values.isEmpty()) return
-            val options = getOptions(values.keys.flatMap { listOf(it.key, it.supportKey) })
+            val options = reportedOptions ?: getOptions(values.keys.flatMap { listOf(it.key, it.supportKey) })
             if (values.any { (option, value) -> value !in option.choices(options) }) {
                 throw IOException("The X4 no longer offers one of these settings in this mode. Check its screen and edit the preset.")
             }
@@ -252,7 +255,18 @@ internal class Insta360Camera(private val connectivity: ConnectivityManager) : A
             return JsonParser.parseString(options.toString()).asJsonObject
         }
 
-        fun selectMode(mode: ShootingMode) {
+        fun selectStandardMode(mode: ShootingMode) {
+            selectMode(mode)
+            if (mode == ShootingMode.VIDEO) {
+                val options = getOptions(listOf(X4Option.VIDEO_TYPE.key, X4Option.VIDEO_TYPE.supportKey))
+                val current = options.get(X4Option.VIDEO_TYPE.key)?.takeIf { it.isJsonPrimitive }?.asString
+                if (current != null && current != "normal") {
+                    applyOptions(mapOf(X4Option.VIDEO_TYPE to com.google.gson.JsonPrimitive("normal")), options)
+                }
+            }
+        }
+
+        private fun selectMode(mode: ShootingMode) {
             val requested = if (mode == ShootingMode.PHOTO) "image" else "video"
             val names = JSONObject().put("optionNames", JSONArray().put("captureMode"))
             fun currentMode() = command("camera.getOptions", names)

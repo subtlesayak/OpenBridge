@@ -18,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -192,7 +193,6 @@ internal class CasioWatchInput(
         // Dispatchers.Main posts initial execution, so the job is assigned before it runs.
         attempt = CoroutineScope(Dispatchers.Main).launch {
             val owner = coroutineContext[Job]
-            var retryDelay = 800L
             var shortPressReadAt: Long? = null
             fun remainingRecoveryMs() = remainingCasioRecoveryMs(
                 SETUP_TIMEOUT_MS, receivedAtNanos, SystemClock.elapsedRealtimeNanos()
@@ -206,7 +206,7 @@ internal class CasioWatchInput(
                 if (api.isConnectedTo(device.address)) {
                     val setupMillis = (SystemClock.elapsedRealtimeNanos() - receivedAtNanos) / 1_000_000
                     // GShockAPI reads the button during initialization and caches it for this connection.
-                    val button = withTimeoutOrNull(minOf(2_000L, remainingRecoveryMs())) { api.getPressedButton() }
+                    val button = readCasioButton(minOf(2_000L, remainingRecoveryMs())) { api.getPressedButton() }
                     coroutineContext.ensureActive()
                     if (!api.isConnectedTo(device.address)) {
                         log("Casio connection ended before button delivery; scan_to_setup_ms=$setupMillis")
@@ -218,7 +218,7 @@ internal class CasioWatchInput(
                     }
                     val delivered = when {
                         button == null -> {
-                            log("Casio button read timed out; scan_to_setup_ms=$setupMillis")
+                            log("Casio button read did not complete; scan_to_setup_ms=$setupMillis")
                             false
                         }
                         button == IO.WatchButton.INVALID -> {
@@ -249,18 +249,16 @@ internal class CasioWatchInput(
             } catch (_: RuntimeException) {
                 coroutineContext.ensureActive()
                 log("Casio watch connection or button read failed")
-                status = "Watch connection interrupted. Retrying…"
-                retryDelay = SCAN_RETRY_MS
             } finally {
                 if (attempt === owner) {
                     attempt = null
                     runCatching { api.disconnect() }
                     if (peer == device) {
                         shortPressReadAt?.let {
-                            log("Casio short press · scan restart scheduled read_to_restart_ms=${SystemClock.elapsedRealtime() - it + retryDelay}")
+                            log("Casio short press · scan restart scheduled read_to_restart_ms=${SystemClock.elapsedRealtime() - it + RESCAN_AFTER_SESSION_MS}")
                         }
-                        if (retryDelay != SCAN_RETRY_MS) status = "Getting ready for the next watch press…"
-                        handler.postDelayed(scanAgain, retryDelay)
+                        status = "Getting ready for the next watch press…"
+                        handler.postDelayed(scanAgain, RESCAN_AFTER_SESSION_MS)
                     }
                 }
             }
@@ -269,6 +267,7 @@ internal class CasioWatchInput(
 
     private companion object {
         const val SCAN_RETRY_MS = 5_000L
+        const val RESCAN_AFTER_SESSION_MS = 800L
         const val SETUP_TIMEOUT_MS = 14_000L
     }
 }
@@ -291,3 +290,13 @@ internal suspend fun awaitCasioSetup(timeoutMs: Long, connect: suspend () -> Uni
         coroutineContext.ensureActive()
         true
     } ?: false
+
+internal suspend fun readCasioButton(timeoutMs: Long, read: suspend () -> IO.WatchButton): IO.WatchButton? =
+    try {
+        withTimeoutOrNull(timeoutMs) { read() }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: RuntimeException) {
+        currentCoroutineContext().ensureActive()
+        null
+    }

@@ -18,7 +18,10 @@ class NativeChecks:Instrumentation() {
     private var gamepadMediaProbe = false
     private var mappingSoundProbe = false
     private var rideRoutineTimestampProbe = false
+    private var desktopLinkCleanupProbe = false
+    private var sonyRoutineProbe = false
     private var gadgetbridgeRefreshProbe = false
+    private var appShortcutProbe = false
     internal var obsRoutinePort: Int? = null
         private set
     internal var galleryRenderedSeek = false
@@ -39,7 +42,10 @@ class NativeChecks:Instrumentation() {
         gamepadMediaProbe = arguments?.getString("gamepadMediaProbe") == "true"
         mappingSoundProbe = arguments?.getString("mappingSoundProbe") == "true"
         rideRoutineTimestampProbe = arguments?.getString("rideRoutineTimestampProbe") == "true"
+        desktopLinkCleanupProbe = arguments?.getString("desktopLinkCleanupProbe") == "true"
+        sonyRoutineProbe = arguments?.getString("sonyRoutineProbe") == "true"
         gadgetbridgeRefreshProbe = arguments?.getString("gadgetbridgeRefreshProbe") == "true"
+        appShortcutProbe = arguments?.getString("appShortcutProbe") == "true"
         obsRoutinePort = arguments?.getString("obsRoutinePort")?.toIntOrNull()?.takeIf { it in 1..65535 }
         casioButtonCount = arguments?.getString("casioButtonCount")?.toIntOrNull()?.coerceIn(1, 3) ?: 1
         start()
@@ -62,8 +68,14 @@ class NativeChecks:Instrumentation() {
             JUnitCore.runClasses(app.gripbridge.remote.AndroidMediaCommandProbe::class.java)
         } else if (gamepadMediaProbe) {
             JUnitCore.runClasses(app.gripbridge.remote.GamepadMediaProbe::class.java)
+        } else if (desktopLinkCleanupProbe) {
+            JUnitCore.runClasses(app.gripbridge.remote.DesktopLinkCleanupProbe::class.java)
+        } else if (sonyRoutineProbe) {
+            JUnitCore.runClasses(app.gripbridge.sony.SonyRoutineProbe::class.java)
         } else if (gadgetbridgeRefreshProbe) {
             JUnitCore.runClasses(app.gripbridge.remote.GadgetbridgeRefreshProbe::class.java)
+        } else if (appShortcutProbe) {
+            JUnitCore.runClasses(app.gripbridge.remote.AppShortcutProbe::class.java)
         } else if (rideRoutineTimestampProbe) {
             JUnitCore.runClasses(app.gripbridge.sessions.RideRoutineTimestampProbe::class.java)
         } else if (mappingSoundProbe) {

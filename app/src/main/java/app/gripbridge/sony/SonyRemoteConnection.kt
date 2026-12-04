@@ -26,7 +26,7 @@ internal class SonyRemoteConnection(
     private val changed: () -> Unit,
 ) : AutoCloseable {
     private data class Selection(val key: String, val name: String)
-    private data class CaptureRequest(val call: Call, val gamepad: Boolean)
+    private data class CaptureRequest(val call: Call, val gamepad: Boolean, val owner: Any?)
 
     private val main = Handler(Looper.getMainLooper())
     private var observer: ConnectivityManager.NetworkCallback? = null
@@ -154,7 +154,20 @@ internal class SonyRemoteConnection(
         changed()
     }
 
-    fun capture(key: String, action: SonyCapture, gamepad: Boolean, completed: (TargetDelivery) -> Unit) {
+    fun capture(key: String, action: SonyCapture, gamepad: Boolean, completed: (TargetDelivery) -> Unit) =
+        capture(key, action, gamepad, owner = null, timeoutMs = 8_000L, completed = completed)
+
+    fun captureRoutine(key: String, action: SonyCapture, owner: Any, deadlineMs: Long, completed: (TargetDelivery) -> Unit) {
+        val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+        if (remainingMs <= 0) completed(TargetDelivery.failed("The Sony camera step expired before sending."))
+        else capture(key, action, gamepad = false, owner = owner,
+            timeoutMs = remainingMs.coerceAtMost(8_000L), completed = completed)
+    }
+
+    private fun capture(
+        key: String, action: SonyCapture, gamepad: Boolean, owner: Any?, timeoutMs: Long,
+        completed: (TargetDelivery) -> Unit,
+    ) {
         val boundClient = client
         if (cameraKey != key || boundClient == null || !supports(action)) {
             completed(TargetDelivery.failed("Connect the assigned Sony camera and check its available controls."))
@@ -165,19 +178,21 @@ internal class SonyRemoteConnection(
             return
         }
         val request = enqueue(boundClient, SonyRemoteApi.capture(action),
-            TargetDelivery(TargetDelivery.State.UNKNOWN, "Sony connection ended or timed out."), SonyRemoteApi::delivery
+            TargetDelivery(TargetDelivery.State.UNKNOWN, "Sony connection ended or timed out."), SonyRemoteApi::delivery,
+            timeoutMs,
         ) { call, delivery ->
             if (command?.call !== call) return@enqueue
             command = null
             completed(delivery)
         }
-        command = CaptureRequest(request, gamepad)
+        command = CaptureRequest(request, gamepad, owner)
     }
 
     private fun <T> enqueue(
         client: OkHttpClient, request: Request, unavailable: T,
-        read: (Response) -> T, complete: (Call, T) -> Unit,
+        read: (Response) -> T, timeoutMs: Long? = null, complete: (Call, T) -> Unit,
     ): Call = client.newCall(request).also { call ->
+        if (timeoutMs != null) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 main.post { complete(call, unavailable) }
@@ -191,9 +206,9 @@ internal class SonyRemoteConnection(
         })
     }
 
-    fun cancelCapture(gamepadOnly: Boolean = false) {
+    fun cancelCapture(gamepadOnly: Boolean = false, owner: Any? = null) {
         val current = command ?: return
-        if (gamepadOnly && !current.gamepad) return
+        if (gamepadOnly && !current.gamepad || owner != null && current.owner !== owner) return
         current.call.cancel()
         command = null
     }

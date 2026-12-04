@@ -1395,7 +1395,7 @@ class MainActivity : OpenGripActivity() {
         cameraMode.stateDescription = if(ready)modeLabel(status?.mode) else null
         feedback.update(if(camera.lastCommand == "No command") "" else camera.lastCommand)
         feedback.visibility = if(camera.lastCommand == "No command") View.GONE else View.VISIBLE
-        sonyInput.visibility = if (sonyInputRequested || s.sonyConnected) View.VISIBLE else View.GONE
+        sonyInput.visibility = if (sonyInputRequested || s.sonyConnected || s.savedSonyGrip) View.VISIBLE else View.GONE
         val savedSonyBond = if (s.active && !s.sonyConnected) s.sonySavedBondState else null
         val sonyBonded = if (s.sonyConnected) s.sonyBonded else savedSonyBond == BluetoothDevice.BOND_BONDED
         val sonyUi = SonyPairingUi.render(s.active,s.sonyConnected,
@@ -1450,9 +1450,9 @@ class MainActivity : OpenGripActivity() {
         val secondAvailable = s.availableSecondaryCameras.isNotEmpty()
         val secondName = second?.controlCameraName
         val secondConnected = second?.connected == true
-        djiOutput.visibility = if (outputSetup == OutputSetup.DJI || s.dji.connected || secondConnected)
+        djiOutput.visibility = if (outputSetup == OutputSetup.DJI || saved != null || s.dji.connected || secondConnected)
             View.VISIBLE else View.GONE
-        secondDjiOutput.visibility = if (secondConnected || outputSetup == OutputSetup.DJI && (secondOpen || secondAvailable))
+        secondDjiOutput.visibility = if (secondConnected || secondAvailable || outputSetup == OutputSetup.DJI && secondOpen)
             View.VISIBLE else View.GONE
         sonyWifiOutput.visibility = if (outputSetup == OutputSetup.SONY || s.sonyWifi.active) View.VISIBLE else View.GONE
         insta360Output.visibility = if (outputSetup == OutputSetup.X4 || instaConnected || s.insta360.busy)

@@ -25,8 +25,8 @@ internal object RideExport {
 
     private fun gpx(track: RideTrack, output: Writer) {
         output.write("""<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="OpenGrip" xmlns="http://www.topografix.com/GPX/1/1" xmlns:opengrip="https://opengrip.app/telemetry/1">
-<trk><name>OpenGrip ride</name>
+<gpx version="1.1" creator="OpenBridge" xmlns="http://www.topografix.com/GPX/1/1" xmlns:opengrip="https://opengrip.app/telemetry/1">
+<trk><name>OpenBridge ride</name>
 """)
         var segment: Int? = null
         for (fix in track.fixes) {

@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import androidx.core.content.ContextCompat
+import java.time.LocalTime
+import java.time.ZonedDateTime
 import java.util.UUID
 
 /** A wakeup for the currently armed in-memory routine, owned by the running bridge. */
@@ -56,4 +58,12 @@ internal class RoutineAlarm(private val context: Context, private val onDue: () 
         cancel()
         context.unregisterReceiver(receiver)
     }
+}
+
+internal fun nextRoutineClockTime(now: ZonedDateTime, selected: LocalTime): ZonedDateTime {
+    val date = now.toLocalDate()
+    val today = date.atTime(selected).atZone(now.zone)
+    if (today.isAfter(now)) return today
+    val laterToday = today.withLaterOffsetAtOverlap()
+    return if (laterToday.isAfter(now)) laterToday else date.plusDays(1).atTime(selected).atZone(now.zone)
 }

@@ -1,5 +1,7 @@
 package app.gripbridge.sony
 
+import app.gripbridge.core.ShootingMode
+import app.gripbridge.core.TakeMacroSettings
 import app.gripbridge.core.TargetDelivery
 import com.google.gson.JsonParser
 import okhttp3.OkHttpClient
@@ -10,6 +12,23 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SonyRemoteApiTest {
+    @Test fun routineMapsOnlyPhotoAndRecordingToSonyCommands() {
+        val camera = TakeMacroSettings()
+        val actions = listOf(
+            camera.copy(cameraPhoto = true) to "actTakePicture",
+            camera.copy(recording = true) to "startMovieRec",
+            camera.copy(recording = false) to "stopMovieRec",
+        )
+        for ((settings, expectedMethod) in actions) {
+            val body = okio.Buffer()
+            checkNotNull(SonyRemoteApi.capture(checkNotNull(settings.sonyCapture())).body).writeTo(body)
+            assertEquals(expectedMethod, JsonParser.parseString(body.readUtf8()).asJsonObject.get("method").asString)
+        }
+        assertNull(camera.copy(shootingMode = ShootingMode.PHOTO).sonyCapture())
+        assertNull(camera.copy(shootingMode = ShootingMode.VIDEO).sonyCapture())
+        assertNull(camera.copy(cameraEnabled = false).sonyCapture())
+    }
+
     @Test fun cameraFunctionReadsOnlyDocumentedValuesFromEitherReply() {
         assertEquals("Remote Shooting", sonyCameraFunction("""{"id":1,"result":["Remote Shooting"]}"""))
         assertEquals("Contents Transfer", sonyCameraFunction(

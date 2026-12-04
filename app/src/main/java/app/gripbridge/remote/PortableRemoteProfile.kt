@@ -5,6 +5,7 @@ import app.gripbridge.insta360.X4Preset
 
 import app.gripbridge.core.CasioCnctAction
 import app.gripbridge.core.CasioFindAction
+import app.gripbridge.core.CasioHoldSlot
 import app.gripbridge.core.CasioShortAction
 import app.gripbridge.core.CnctCommand
 import app.gripbridge.core.MappingAction
@@ -60,6 +61,8 @@ internal object PortableRemoteProfile {
     private const val X4_PRESET_VERSION = "opengrip-profile-17"
     private const val PHONE_BUTTON_VERSION = "opengrip-profile-18"
     private const val ROUTINE_SHARING_VERSION = "opengrip-profile-19"
+    private const val CASIO_HOLD_VERSION = "opengrip-profile-20"
+    private const val LOCAL_CASIO_DESTINATION_VERSION = "opengrip-profile-21"
     const val DESKTOP_REASSIGN = "desktop_target_needs_assignment"
     private val fields = buildMap<String, (String) -> Any?> {
         fun choices(key: String, options: List<Enum<*>>) {
@@ -82,7 +85,6 @@ internal object PortableRemoteProfile {
         flag("casio_short_capture")
         choices("casio_find_action", CasioFindAction.entries)
         flag("casio_holds_swapped")
-        put("casio_find_routine") { it }
         choices("casio_short_action", CasioShortAction.entries)
         put("casio_short_routine") { it }
         put(CasioShortAction.CAMERA_TARGET_KEY) { "reassign" }
@@ -91,9 +93,11 @@ internal object PortableRemoteProfile {
         number("zoom_threshold", 0..255)
         choices("combined_android", MediaMappingAction.entries)
         choices("combined_desktop", MediaMappingAction.options(forDesktop = true))
-        choices("casio_cnct_action", CasioCnctAction.entries.filter { it != CasioCnctAction.OPEN_WEBSITE })
-        put(CasioCnctAction.CAMERA_TARGET_KEY) { "reassign" }
-        put("casio_cnct_value") { it } // Validated against the selected shortcut below.
+        for (slot in CasioHoldSlot.entries) {
+            choices(slot.actionKey, CasioCnctAction.entries)
+            put(slot.cameraKey) { "reassign" }
+            put(slot.valueKey) { it } // Validated against the action below.
+        }
         for (key in assignableRemoteKeys) {
             choices(key.name, MappingAction.entries)
             put(key.cameraTargetKey) { "reassign" }
@@ -188,6 +192,13 @@ internal object PortableRemoteProfile {
         }
         val values = Properties().apply {
             setProperty("format", when {
+                CasioHoldSlot.entries.any { slot ->
+                    val command = CasioCnctAction.fromPreference(portable[slot.actionKey] as? String).command
+                    (command as? CnctCommand.Shortcut)?.requiresLocalDestination == true
+                } -> LOCAL_CASIO_DESTINATION_VERSION
+                CasioHoldSlot.FIND.actionKey in portable ||
+                    portable[CasioHoldSlot.CNCT.actionKey] in setOf(CasioCnctAction.NEXT_PROFILE.name,
+                        CasioCnctAction.NEXT_TARGET.name) -> CASIO_HOLD_VERSION
                 portable["share_routines_across_remotes"] == true -> ROUTINE_SHARING_VERSION
                 PadButton.phoneButtons.any { button -> "gamepad_${button.name}" in portable } -> PHONE_BUTTON_VERSION
                 portable.keys.any { it.endsWith("_x4_preset") } -> X4_PRESET_VERSION
@@ -234,7 +245,7 @@ internal object PortableRemoteProfile {
             setOf(VERSION, PINNED_CAMERA_VERSION, ROUTINE_CAMERA_VERSION, ROUTINE_DESKTOP_VERSION,
                 GRIP_CAMERA_VERSION, BANK_CAMERA_VERSION, CNCT_CAMERA_VERSION, CONTROLLER_PLAYER_VERSION,
                 ROUTINE_PLAYER_VERSION, GADGETBRIDGE_ROUTINE_VERSION, ROUTINE_PHOTO_VERSION, ROUTINE_OBS_VERSION,
-                DESKTOP_REASSIGN_VERSION, MIC_REASSIGN_VERSION, SHARED_ACTION_VERSION, CAMERA_MODE_VERSION, X4_PRESET_VERSION, PHONE_BUTTON_VERSION, ROUTINE_SHARING_VERSION))
+                DESKTOP_REASSIGN_VERSION, MIC_REASSIGN_VERSION, SHARED_ACTION_VERSION, CAMERA_MODE_VERSION, X4_PRESET_VERSION, PHONE_BUTTON_VERSION, ROUTINE_SHARING_VERSION, CASIO_HOLD_VERSION, LOCAL_CASIO_DESTINATION_VERSION))
         val name = values.getProperty("name")?.trim()
         require(name != null && validName(name))
         return Document(name, sanitize(values.stringPropertyNames().associateWith(values::getProperty)))
@@ -246,7 +257,7 @@ internal object PortableRemoteProfile {
         }
         val ids = TakeMacro.entries.map { it.name } + custom
         for ((key, parse) in fields) {
-            if (key == "casio_cnct_value" || key == RoutineRef.LIST_KEY) continue
+            if (CasioHoldSlot.entries.any { it.valueKey == key } || key == RoutineRef.LIST_KEY) continue
             settings[key]?.let(parse)?.let { put(key, it) }
         }
         if (get(DESKTOP_REASSIGN) != true) remove(DESKTOP_REASSIGN)
@@ -278,9 +289,13 @@ internal object PortableRemoteProfile {
                     MediaMappingAction.RESUME_LAST.name, MediaMappingAction.LIKE_TRACK.name))
                 remove("take_${id}_phone_player")
         }
-        if (get("casio_find_action") != CasioFindAction.ROUTINE.name || get("casio_find_routine") !in ids) {
-            if (get("casio_find_action") == CasioFindAction.ROUTINE.name) remove("casio_find_action")
-            remove("casio_find_routine")
+        if (CasioHoldSlot.FIND.actionKey in settings) {
+            remove("casio_find_action")
+            remove("casio_find_switch")
+        } else if (get("casio_find_action") == CasioFindAction.ROUTINE.name) {
+            val routine = settings[CasioHoldSlot.FIND.valueKey]
+            if (routine != null && routine in ids) put(CasioHoldSlot.FIND.valueKey, routine)
+            else remove("casio_find_action")
         }
         for (gesture in GadgetbridgeGesture.entries) {
             if (get(gesture.preferenceKey) !in ids) remove(gesture.preferenceKey)
@@ -310,8 +325,6 @@ internal object PortableRemoteProfile {
             val key = bankRoutineKey(mode, button)
             if (get(key) !in ids) remove(key)
         }
-        val command = CasioCnctAction.fromPreference(get("casio_cnct_action") as? String).command
-        if (command.cameraMapping == null) remove(CasioCnctAction.CAMERA_TARGET_KEY)
         if (get("casio_short_action") == CasioShortAction.ROUTINE.name) {
             if (get("casio_short_routine") !in ids) {
                 put("casio_short_action", CasioShortAction.UNASSIGNED.name)
@@ -323,17 +336,22 @@ internal object PortableRemoteProfile {
             get("casio_short_action") as? String, get("casio_short_capture") as? Boolean ?: true,
         )
         if (watchAction.cameraAction == null) remove(CasioShortAction.CAMERA_TARGET_KEY)
-        val raw = settings["casio_cnct_value"]
-        when (command) {
-            is CnctCommand.Shortcut -> {
-                val value = raw?.let(command::normalize)
-                if (command.privateNumber || value == null) remove("casio_cnct_action")
-                else put("casio_cnct_value", value)
+        for (slot in CasioHoldSlot.entries) {
+            val action = CasioCnctAction.fromPreference(get(slot.actionKey) as? String)
+            val command = action.command
+            if (command.cameraMapping == null) remove(slot.cameraKey)
+            val raw = settings[slot.valueKey]
+            val value = when (command) {
+                is CnctCommand.Shortcut -> {
+                    if (command.requiresLocalDestination) continue
+                    raw?.let(command::normalize)
+                }
+                CnctCommand.SavedRoutine -> raw?.takeIf { it in ids }
+                else -> continue
             }
-            CnctCommand.SavedRoutine -> {
-                if (raw == null || raw !in ids) remove("casio_cnct_action") else put("casio_cnct_value", raw)
-            }
-            else -> Unit
+            if (value != null) put(slot.valueKey, value)
+            else if (slot == CasioHoldSlot.CNCT) remove(slot.actionKey)
+            else put(slot.actionKey, CasioCnctAction.WATCH_READY.name)
         }
     }
 }
