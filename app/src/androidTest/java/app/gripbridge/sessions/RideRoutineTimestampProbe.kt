@@ -272,7 +272,8 @@ class RideRoutineTimestampProbe {
         try {
             setLocationEnabled(false)
             runner.runOnMainSync {
-                check(activity.findViewById<View>(R.id.nav_sessions).performClick())
+                check(activity.findViewById<View>(R.id.nav_settings).performClick())
+                check(activity.findViewById<View>(R.id.open_ride_sessions).performClick())
                 check(startRideButton(activity).performClick())
             }
             waitFor {

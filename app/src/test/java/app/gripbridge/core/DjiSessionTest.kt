@@ -1,5 +1,8 @@
 package app.gripbridge.core
 
+import app.gripbridge.interop.DeviceId
+import app.gripbridge.interop.DjiAssignmentRouting
+import app.gripbridge.interop.LegacyInputEvents
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -35,6 +38,66 @@ class DjiSessionTest {
         r.s.disconnect()
         assertEquals(TargetDelivery.State.UNKNOWN, results.last().state)
         assertEquals(3, results.size)
+    }
+
+    @Test fun gripPacketsRouteThroughAssignmentsToRecordingWithPreviewAndReconnect() {
+        val rig = Rig()
+        rig.auth()
+        rig.status()
+        val bridge = BridgeCoordinator(rig.s, rig.logs::add)
+        val decoder = SonyCommandDecoder()
+        val receipts = mutableListOf<TargetDelivery>()
+        val previews = mutableListOf<String>()
+        val base = rig.frames.size
+        bridge.sonyCameraOutput = { key, mapping, modeAware ->
+            DjiAssignmentRouting.dispatch(
+                LegacyInputEvents.gripInput(DeviceId("grip-fixture"), key, rig.time * 1_000_000),
+                mapping, modeAware, DeviceId("action-6-fixture"),
+                send = { action, _, _, result -> bridge.dispatchCameraAction(action, key.name, result) },
+                onReceipt = receipts::add,
+            )
+        }
+
+        fun movie(preview: Boolean = false) {
+            // A MOVIE press, repeated write while held, and release.
+            for (code in listOf(0x0F, 0x0F, 0x0E)) {
+                rig.time += 100
+                val event = decoder.decode(byteArrayOf(1, code.toByte()), rig.time) ?: continue
+                if (preview) bridge.preview(event) { _, action, _ -> previews += action }
+                else bridge.accept(event)
+            }
+        }
+
+        movie(preview = true)
+        assertEquals(1, previews.size)
+        assertEquals(base, rig.frames.size)
+        movie()
+        assertEquals(base + 1, rig.frames.size)
+        val start = rig.frames.last()
+        assertEquals(0x1D, start.set)
+        assertEquals(3, start.id)
+        rig.ack(start.sequence)
+        assertTrue(receipts.isEmpty())
+        rig.status(recording = true)
+        assertEquals(TargetDelivery.State.ACKNOWLEDGED, receipts.single().state)
+
+        movie()
+        assertEquals(base + 2, rig.frames.size)
+        rig.ack()
+        rig.status(recording = false)
+        assertEquals(List(2) { TargetDelivery.State.ACKNOWLEDGED }, receipts.map { it.state })
+
+        movie()
+        assertEquals(base + 3, rig.frames.size)
+        val interrupted = rig.frames.last().sequence
+        rig.s.disconnect()
+        assertEquals(TargetDelivery.State.UNKNOWN, receipts.last().state)
+        rig.auth()
+        rig.status()
+        val reconnected = rig.frames.size
+        rig.ack(interrupted)
+        assertEquals(reconnected, rig.frames.size)
+        assertEquals(3, receipts.size)
     }
 
     @Test fun recordingReportsObservedConfirmationAndDoesNotReplayOnLinkLoss() {
@@ -172,7 +235,7 @@ class DjiSessionTest {
         bridge.selectProfile(RemoteProfile.COMBINED)
         bridge.combinedOutput = { combinedPresses++ }
         bridge.sonyRoutine = { key -> TakeMacro.START.routine.takeIf { key == SonyKey.C1 } }
-        bridge.sonyRoutineOutput = { takePresses++ }
+        bridge.sonyRoutineOutput = { _, _ -> takePresses++ }
         for (edge in Edge.entries) bridge.accept(SonyEvent(SonyKey.C1, edge))
         for (edge in Edge.entries) bridge.accept(SonyEvent(SonyKey.MOVIE, edge))
         assertEquals(1, takePresses)
@@ -188,9 +251,9 @@ class DjiSessionTest {
             var normalMedia = 0
             val dryRuns = mutableListOf<String>()
             bridge.sonyRoutine = { key -> TakeMacro.START.routine.takeIf { key == SonyKey.MOVIE } }
-            bridge.sonyRoutineOutput = { routines++ }
-            bridge.mediaOutput = { normalMedia++ }
-            bridge.desktopOutput = { normalMedia++ }
+            bridge.sonyRoutineOutput = { _, _ -> routines++ }
+            bridge.mediaOutput = { _, _ -> normalMedia++ }
+            bridge.desktopOutput = { _, _ -> normalMedia++ }
             for (edge in Edge.entries) bridge.accept(SonyEvent(SonyKey.MOVIE, edge))
             assertEquals(1, routines)
             assertEquals(0, normalMedia)

@@ -103,7 +103,7 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
     }
 
     fun dispatch(action: MediaMappingAction): TargetDelivery {
-        val current = attempt ?: return TargetDelivery.failed("Connect the selected computer in Remote.")
+        val current = attempt ?: return TargetDelivery.failed("Connect the selected computer in Devices → Outputs.")
         val host = current.host ?: return TargetDelivery.failed("Finish pairing and select the computer.")
         val proxy = current.proxy ?: return TargetDelivery.failed("Waiting for Bluetooth HID.")
         if (!current.connected || !catchPermission(false) { host.bondState == BluetoothDevice.BOND_BONDED }) {

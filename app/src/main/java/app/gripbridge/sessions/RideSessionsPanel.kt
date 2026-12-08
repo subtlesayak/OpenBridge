@@ -40,7 +40,7 @@ internal class RideSessionsPanel(
         message(if (precise()) "Location allowed. Start the ride when ready." else "Precise location is required to record a ride.")
     }
     private val askNotification = activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        message(if (it) "Notifications allowed. Start the ride when ready." else "You can stop the ride from Sessions.")
+        message(if (it) "Notifications allowed. Start the ride when ready." else "You can stop the ride from Ride sessions.")
     }
     private val exports = RideFormat.entries.associateWith { format ->
         activity.registerForActivityResult(ActivityResultContracts.CreateDocument(format.mime)) { uri ->
@@ -86,7 +86,7 @@ internal class RideSessionsPanel(
     private val settings = activity.getSharedPreferences("ride_ui", Context.MODE_PRIVATE)
 
     init {
-        ui.heading(parent, "Sessions", "Record rides and export telemetry for Cameraderie.")
+        ui.heading(parent, "Ride sessions", "Record rides and export telemetry for Cameraderie.")
         val current = ui.card(parent, "Ride logging")
         ui.row(current, start, startWithRoutine)
         ui.row(current, marker, stop)
@@ -161,7 +161,7 @@ internal class RideSessionsPanel(
                     renderRoutine(service)
                 }
             } else RideSessionService.command(activity, RideSessionService.START)
-            // The visible Sessions screen starts the service. It promotes itself only
+            // The visible Ride sessions screen starts the service. It promotes itself only
             // after checking location and creating the ride.
             activity.startService(request)
         } catch (_: RuntimeException) {

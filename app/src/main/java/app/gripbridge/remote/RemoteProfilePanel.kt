@@ -20,6 +20,18 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import app.gripbridge.BridgeService
+import app.gripbridge.interop.ControllerAssignmentSlot
+import app.gripbridge.interop.ControlId
+import app.gripbridge.interop.DeviceId
+import app.gripbridge.interop.AndroidHidRegistrations
+import app.gripbridge.interop.AndroidPhoneDevice
+import app.gripbridge.interop.Device
+import app.gripbridge.interop.DeviceDirectory
+import app.gripbridge.interop.GadgetbridgeRegistration
+import app.gripbridge.interop.LegacyDeviceRegistrations
+import app.gripbridge.interop.LegacyInputEvents
+import app.gripbridge.interop.Trigger
+import app.gripbridge.ui.DeviceAssignmentPanel
 import app.gripbridge.BridgeService.IdentifiedControl
 import app.gripbridge.core.CasioCnctAction
 import app.gripbridge.core.CasioShortAction
@@ -65,6 +77,7 @@ internal class RemoteProfilePanel(
     parent: LinearLayout,
     private val preferences: SharedPreferences,
     private val showProfileFiles: () -> Unit,
+    testControls: () -> Unit,
     private val connectedService: () -> BridgeService?
 ) {
     private enum class Input(val label: String) {
@@ -79,12 +92,10 @@ internal class RemoteProfilePanel(
     var gamepadDryRun = preferences.getBoolean("controller_dry_run", true)
         private set
 
-    private val mapping = Input.entries.associateWith { input ->
-        ui.action(input.label) { connectedService()?.let { showInputMappings(it, input) } }
-    }
-    private val mappingPreview = Input.entries.associateWith { ui.text("", secondary = true) }
-    private val noInputs = ui.text("No input ready. Connect a device in Devices or open saved mappings under More options.",
-        secondary = true)
+    private val deviceAssignments = DeviceAssignmentPanel(
+        activity, ui, connectedService, ::deviceProfileSummary, ::editDeviceProfileMapping, ::showDeviceOptions, testControls,
+    )
+    private val noInputs = ui.text("Add an input in Devices to assign its controls.", secondary = true)
     private val inputManager get() = activity.getSystemService(InputManager::class.java)
 
     private fun chooseControllerAssignment(title: String, buttons: List<PadButton>) {
@@ -97,9 +108,9 @@ internal class RemoteProfilePanel(
         }
     }
 
-    private fun editControllerAssignment(service: BridgeService, button: PadButton) {
+    private fun editControllerAssignment(service: BridgeService, button: PadButton, device: DeviceId? = null) {
         val profile = service.activeRemoteProfile
-        val slot = "gamepad_${button.name}_routine"
+        val slot = ControllerAssignmentSlot(button, device).routine
         val shared = service.availableSharedActions(slot)
         val actions = PadAction.entries.filter {
             when (it) {
@@ -108,37 +119,52 @@ internal class RemoteProfilePanel(
                 else -> true
             }
         }
-        choose(button.label, actions, service.gamepadAction(button),
-            { if (it == PadAction.RUN_ROUTINE) "Choose shared action" else it.label }) { action ->
+        val choices = if (device == null) actions else listOf(null) + actions
+        val selected = if (device != null && !service.hasControllerOverride(button, device)) null
+            else service.gamepadAction(button, device)
+        choose(button.label, choices, selected, {
+            when (it) {
+                null -> "Use shared controller mapping"
+                PadAction.RUN_ROUTINE -> "Choose shared action"
+                else -> it.label
+            }
+        }) { action ->
             if (connectedService() !== service || service.activeRemoteProfile != profile) return@choose
+            if (action == null) {
+                if (device != null && !service.resetControllerOverride(button, device)) {
+                    Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_SHORT).show()
+                }
+                render(service)
+                return@choose
+            }
             fun save(
                 routine: RoutineRef? = null, playback: PadMediaTarget? = null, camera: String? = null,
                 player: String? = null,
             ) {
                 if (connectedService() !== service || service.activeRemoteProfile != profile) return
-                if (!service.setGamepadAction(button, action, routine, playback, camera, player)) {
+                if (!service.setGamepadAction(button, action, routine, playback, camera, player, device)) {
                     Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_SHORT).show()
                 }
                 render(service)
             }
             fun choosePhonePlayer() {
                 val apps = service.mediaTargets()
-                choose("Phone media app", listOf("") + apps, service.gamepadPhonePlayer(button) ?: "", {
+                choose("Phone media app", listOf("") + apps, service.gamepadPhonePlayer(button, device) ?: "", {
                     if (it.isEmpty()) "Use profile player" else service.mediaTargetLabel(it)
                 }) { save(playback = PadMediaTarget.PHONE, player = it.ifEmpty { null }) }
             }
             when {
                 action == PadAction.RUN_ROUTINE ->
-                    chooseRoutine(service, slot, service.gamepadRoutine(button)) { save(routine = it) }
+                    chooseRoutine(service, slot, service.gamepadRoutine(button, device)) { save(routine = it) }
                 action.usesActiveCamera ->
-                    chooseCameraOutput(service, action, service.gamepadCameraTarget(button)) { save(camera = it) }
+                    chooseCameraOutput(service, action, service.gamepadCameraTarget(button, device)) { save(camera = it) }
                 action.media?.availableOnDesktop == true ->
-                    choose("Playback output", PadMediaTarget.entries, service.gamepadMediaTarget(button), PadMediaTarget::label) {
+                    choose("Playback output", PadMediaTarget.entries, service.gamepadMediaTarget(button, device), PadMediaTarget::label) {
                         if (it == PadMediaTarget.PHONE && action.canPinPhonePlayer) choosePhonePlayer()
                         else {
                             save(playback = it)
                             if (button.onScreen && it == PadMediaTarget.COMPUTER && !service.desktopConnected &&
-                                service.gamepadMediaTarget(button) == it && service.gamepadAction(button) == action) {
+                                service.gamepadMediaTarget(button, device) == it && service.gamepadAction(button, device) == action) {
                                 showLaptopControls()
                             }
                         }
@@ -281,15 +307,18 @@ internal class RemoteProfilePanel(
     private val phoneButtons = PadButton.phoneButtons.associateWith { button ->
         ui.action(button.label) {
             val service = connectedService() ?: return@action
-            if (service.gamepadAction(button) == PadAction.UNASSIGNED) editControllerAssignment(service, button)
-            else service.pressPhoneButton(button)
-            render(service)
+            val control = IdentifiedControl.Controller(button)
+            if (service.gamepadAction(button) == PadAction.UNASSIGNED && service.phoneButtonAssignment(button).isEmpty()) {
+                assignIdentifiedControl(control)
+            } else {
+                service.pressPhoneButton(button)
+            }
+            renderPhoneOutputs(service)
         }
     }
     private val editPhoneButtons = ui.action("Set up phone buttons") {
-        chooseControllerAssignment("Phone button", PadButton.phoneButtons)
+        connectedService()?.registeredDevices()?.get(AndroidPhoneDevice.ref)?.let(deviceAssignments::showDevice)
     }
-    private val laptopControls = ui.action("Laptop controls") { showLaptopControls() }
     private val requestLaptopDiscoverability =
         activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val service = connectedService() ?: return@registerForActivityResult
@@ -326,7 +355,6 @@ internal class RemoteProfilePanel(
             service.desktopConnecting -> "${service.desktopTargetLabel} · Connecting"
             service.desktopAddress == null -> "Pair your laptop in Bluetooth settings, then choose it here."
             !service.active -> "${service.desktopTargetLabel} · Turn on the bridge in the header to connect."
-            !service.remoteUsesDesktop -> "${service.desktopTargetLabel} · Assign a laptop action below to enable connection."
             else -> "${service.desktopTargetLabel} · ${service.desktopStatus}"
         }
         val rows = buildList<Pair<String, () -> Unit>> {
@@ -340,26 +368,11 @@ internal class RemoteProfilePanel(
                     add("Pair as media remote" to { startLaptopPairing(service) })
                 }
             }
-            if (service.active && service.remoteUsesDesktop && service.desktopAddress != null && !service.desktopConnected &&
+            if (service.active && service.desktopAddress != null && !service.desktopConnected &&
                 !service.desktopConnecting) {
                 add("Connect laptop" to {
-                    service.connectDesktop()
+                    service.connectDesktop(manualControls = true)
                     render(service)
-                })
-            }
-            for (button in PadButton.phoneButtons) {
-                val action = service.gamepadAction(button)
-                add("${button.label} · ${action.label}" to {
-                    val actions = PadAction.entries.filter { it.media?.availableOnDesktop == true }
-                    choose(button.label, actions, action, PadAction::label) { selected ->
-                        if (connectedService() === service && service.activeRemoteProfile == profile) {
-                            if (!service.setGamepadAction(button, selected, mediaTarget = PadMediaTarget.COMPUTER)) {
-                                Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_SHORT).show()
-                            }
-                            render(service)
-                            showLaptopControls()
-                        }
-                    }
                 })
             }
         }
@@ -382,42 +395,30 @@ internal class RemoteProfilePanel(
     init {
         ui.add(body, savedProfile)
         ui.add(body, noInputs, 12)
-        for (input in Input.entries) {
-            ui.add(body, mapping.getValue(input), 16)
-            ui.add(body, mappingPreview.getValue(input), 4)
-        }
-        val touchControls = ui.card(body, "Phone buttons")
-        for (row in phoneButtons.values.chunked(2)) {
-            val buttons = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-            for (button in row) {
-                buttons.addView(button, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            }
-            ui.add(touchControls, buttons, 4)
-        }
-        ui.add(touchControls, editPhoneButtons, 4)
-        ui.add(touchControls, laptopControls, 4)
-        ui.add(touchControls, phoneButtonStatus, 4)
-        ui.add(body, ui.action("More options") { showRemoteOptions() }, 16)
+        deviceAssignments.build(body)
+        ui.add(body, ui.action("Assignment options") { showRemoteOptions() }, 16)
         ui.add(body, routineStatus, 8)
         ui.add(body, feedback, 8)
         routineStatus.visibility = View.GONE
         feedback.visibility = View.GONE
     }
 
+    fun buildPhoneOutputs(outputs: LinearLayout) {
+        val touchControls = ui.card(outputs, "Phone buttons")
+        val card = touchControls.parent as View
+        val params = card.layoutParams
+        outputs.removeView(card)
+        outputs.addView(card, 0, params)
+        for (row in phoneButtons.values.chunked(2)) {
+            ui.row(touchControls, row[0], row[1])
+        }
+        ui.add(touchControls, editPhoneButtons, 4)
+        ui.add(touchControls, phoneButtonStatus, 4)
+    }
+
     private fun showRemoteOptions() {
         val service = connectedService() ?: return
         val options = listOf(
-            "Routines" to { showTakeMacros() },
-            "Routine sharing · ${if (service.shareRoutinesAcrossRemotes) "On" else "Off"}" to {
-                val profile = service.activeRemoteProfile
-                choose("Share saved routines across remotes", listOf(false, true), service.shareRoutinesAcrossRemotes,
-                    { if (it) "Allow several remotes to use the same routine" else "Use one remote button per routine" }) {
-                    if (service.activeRemoteProfile == profile && !service.setShareRoutinesAcrossRemotes(it)) {
-                        Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_LONG).show()
-                    }
-                    render(service)
-                }
-            },
             "Profile output mode · ${service.remoteProfile.label()}" to { showControlTarget() },
             "Output settings" to { showOutputs() },
             "Saved mappings" to {
@@ -425,7 +426,7 @@ internal class RemoteProfilePanel(
             },
             "Grip and watch dry run" to { showGripLearning(service) }
         )
-        MaterialAlertDialogBuilder(activity).setTitle("Remote options")
+        MaterialAlertDialogBuilder(activity).setTitle("Assignment options")
             .setItems(options.map { it.first }.toTypedArray()) { _, index -> options[index].second() }
             .setNegativeButton("Close", null).show()
     }
@@ -458,94 +459,46 @@ internal class RemoteProfilePanel(
         if (learning && service.learningFeedback.isNotBlank()) learningDialog?.setMessage(service.learningFeedback)
         savedProfile.update("Profile · ${service.activeRemoteProfile.name}")
 
-        val sonyStatus = when {
-            !service.pairedSonyGrip -> "No Sony grip paired"
-            !service.active -> "Paired · Bridge off"
-            service.sonyGripReady -> "Connected"
-            else -> "Paired · waiting for the grip"
-        }
-        val sonyAction = if (service.remoteProfile == RemoteProfile.COMBINED) {
-            if (service.wholeGripRouting) {
-                "Zoom → ${gripOutputName(service, RockerMode.ZOOM)}\nFocus → ${gripOutputName(service, RockerMode.FOCUS)}"
-            } else if (service.sonyTakeMacro(SonyKey.MOVIE) != null || service.sonyRideMarkerKey == SonyKey.MOVIE) {
-                "${SonyKey.MOVIE.label()} → ${assignedAction(service, SonyKey.MOVIE)}"
-            } else if (service.combinedActions.assigned) {
-                "${SonyKey.MOVIE.label()} → ${combinedSummary(service)}"
-            } else "${SonyKey.MOVIE.label()} → Unassigned"
-        } else "${SonyKey.MOVIE.label()} → ${gripMappingSummary(service, SonyKey.MOVIE).replace('\n', ' ')}"
-        mappingPreview.getValue(Input.SONY).update("$sonyStatus\n$sonyAction")
+        noInputs.visibility = if (deviceAssignments.render(service)) View.GONE else View.VISIBLE
 
-        val casioStatus = when {
-            service.casioWatchAddress == null -> "No watch selected"
-            else -> "Selected watch · ${service.casioListenerState}"
-        }
-        val cnctHold = service.casioHoldSummary(service.casioHoldSlot(find = false))
-        val findHold = service.casioHoldSummary(service.casioHoldSlot(find = true))
-        mappingPreview.getValue(Input.CASIO).update(
-            "$casioStatus\nLower-right press → ${service.casioShortSummary}\n" +
-                "FIND hold → $findHold\nCNCT hold → $cnctHold"
-        )
+        routineStatus.update(service.takeMacroFeedback)
+        routineStatus.visibility = if (service.takeMacroFeedback.isBlank()) View.GONE else View.VISIBLE
+        val status = service.deviceAssignmentFeedback.ifBlank { service.remoteFeedback.ifBlank { service.combinedFeedback } }
+        feedback.update(status)
+        feedback.visibility = if (status.isBlank()) View.GONE else View.VISIBLE
+    }
 
-        val controllers = AndroidGamepadInput.connectedControls(inputManager)
-        val controllerButtons = controllers.flatMap { AndroidGamepadInput.supportedButtons(it) }.distinct()
-        val controllerCount = controllerButtons.count { service.gamepadAction(it) != PadAction.UNASSIGNED }
-        val available = mapOf(
-            Input.SONY to service.sonyGripReady,
-            Input.CASIO to (service.casioWatchAddress != null),
-            Input.CONTROLLER to controllers.isNotEmpty()
-        )
-        for ((input, ready) in available) {
-            val visibility = if (ready) View.VISIBLE else View.GONE
-            mapping.getValue(input).visibility = visibility
-            mappingPreview.getValue(input).visibility = visibility
-        }
-        noInputs.visibility = if (available.values.any { it }) View.GONE else View.VISIBLE
-        noInputs.update(if (!service.active && (service.pairedSonyGrip || service.casioWatchAddress != null))
-            "Start the bridge to use your paired remotes or phone buttons."
-        else "Use phone buttons below or connect a remote in Devices.")
-        mapping.getValue(Input.CONTROLLER).update(
-            controllers.singleOrNull()?.name ?: Input.CONTROLLER.label
-        )
-        mappingPreview.getValue(Input.CONTROLLER).update(
-            when {
-                controllerCount == 0 -> "No controller buttons or keyboard keys assigned"
-                controllerCount == 1 -> "1 button or key assigned"
-                else -> "$controllerCount buttons and keys assigned"
-            }
-        )
-
+    fun renderPhoneOutputs(service: BridgeService, devices: DeviceDirectory = service.registeredDevices()) {
+        val phone = devices[AndroidPhoneDevice.ref]
         var hasAssignedPhoneButton = false
         for ((button, view) in phoneButtons) {
             val action = service.gamepadAction(button)
-            val assigned = action != PadAction.UNASSIGNED
+            val direct = phone?.let {
+                service.deviceAssignment(LegacyInputEvents.activation(it.id, ControlId(button.name), 0).trigger)
+            }.orEmpty()
+            val assigned = direct.isNotEmpty() || action != PadAction.UNASSIGNED
             hasAssignedPhoneButton = hasAssignedPhoneButton || assigned
             view.visibility = if (assigned) View.VISIBLE else View.GONE
             if (assigned) {
-                val routine = service.gamepadRoutine(button)
-                val title = if (action == PadAction.RUN_ROUTINE && routine != null) service.routineName(routine)
-                    else action.label
-                val destination = service.controllerAssignmentSummary(button)?.substringAfter('\n', "").orEmpty()
-                val label = if (destination.isBlank() || destination == title) title else "$title\n$destination"
+                val label = if (direct.isNotEmpty()) deviceAssignments.summary(devices, direct) else {
+                    val routine = service.gamepadRoutine(button)
+                    val title = if (action == PadAction.RUN_ROUTINE && routine != null) service.routineName(routine)
+                        else action.label
+                    val destination = service.controllerAssignmentSummary(button)?.substringAfter('\n', "").orEmpty()
+                    if (destination.isBlank() || destination == title) title else "$title\n$destination"
+                }
                 view.update(label)
                 val description = "${button.label}, ${label.replace('\n', ',')}"
                 if (view.contentDescription != description) view.contentDescription = description
             }
         }
+        phoneButtons.values.chunked(2).forEach { row ->
+            (row.first().parent as View).visibility =
+                if (row.any { it.visibility == View.VISIBLE }) View.VISIBLE else View.GONE
+        }
         editPhoneButtons.update(if (hasAssignedPhoneButton) "Edit phone buttons" else "Set up phone buttons")
-        laptopControls.update(when {
-            service.desktopConnected -> "Laptop controls · ${service.desktopTargetLabel} connected"
-            service.desktopPairing -> "Laptop controls · Pairing"
-            service.desktopConnecting -> "Laptop controls · Connecting"
-            else -> "Laptop controls"
-        })
         phoneButtonStatus.update(service.phoneButtonFeedback)
         phoneButtonStatus.visibility = if (service.phoneButtonFeedback.isBlank()) View.GONE else View.VISIBLE
-
-        routineStatus.update(service.takeMacroFeedback)
-        routineStatus.visibility = if (service.takeMacroFeedback.isBlank()) View.GONE else View.VISIBLE
-        val status = service.remoteFeedback.ifBlank { service.combinedFeedback }
-        feedback.update(status)
-        feedback.visibility = if (status.isBlank()) View.GONE else View.VISIBLE
     }
 
     private fun gripOutputName(service: BridgeService, mode: RockerMode): String {
@@ -610,10 +563,86 @@ internal class RemoteProfilePanel(
         else chooseControllerAssignment("Gamepad button", AndroidGamepadInput.gamepadButtons)
     }
 
+    private fun showDeviceOptions(service: BridgeService, device: Device, parent: LinearLayout) {
+        if (device.adapter != AndroidHidRegistrations.adapter) return
+        ui.add(parent, ui.text("Android delivers these controls while OpenBridge is in focus.", secondary = true))
+        ui.add(parent, controllerPauseSwitch(service), 8)
+    }
+
+    private fun controllerPauseSwitch(service: BridgeService) =
+        ui.toggle("Controller actions paused") { checked ->
+            if (checked != gamepadDryRun) {
+                gamepadDryRun = checked
+                preferences.edit().putBoolean("controller_dry_run", checked).apply()
+                service.onGamepadModeChanged()
+            }
+        }.apply { isChecked = gamepadDryRun }
+
+    fun showDeviceAssignments(device: Device, forget: (() -> Unit)? = null) =
+        deviceAssignments.showDevice(device, forget)
+
+    private fun registeredControl(service: BridgeService, control: IdentifiedControl): Pair<Device, Trigger>? {
+        val directory = service.registeredDevices()
+        val device = when (control) {
+            is IdentifiedControl.Controller ->
+                if (control.button.onScreen) directory[AndroidPhoneDevice.ref] else control.device?.let(directory::find)
+            is IdentifiedControl.Grip -> directory.devices.firstOrNull { it.adapter == LegacyDeviceRegistrations.gripAdapter }
+            is IdentifiedControl.Gadgetbridge -> directory[GadgetbridgeRegistration.ref]
+            is IdentifiedControl.Watch -> directory.devices.firstOrNull { it.adapter == LegacyDeviceRegistrations.watchAdapter }
+        } ?: return null
+        val event = when (control) {
+            is IdentifiedControl.Controller -> LegacyInputEvents.activation(device.id, ControlId(control.button.name), 0)
+            is IdentifiedControl.Grip -> LegacyInputEvents.gripInput(device.id, control.key, 0)
+            is IdentifiedControl.Gadgetbridge -> GadgetbridgeRegistration.input(device.id, control.gesture, 0)
+            IdentifiedControl.Watch.SHORT_PRESS -> LegacyInputEvents.watchInput(device.id, WatchButton.LOWER_RIGHT, 0)
+            IdentifiedControl.Watch.CNCT -> LegacyInputEvents.watchInput(device.id, WatchButton.LOWER_LEFT, 0)
+            IdentifiedControl.Watch.FIND -> LegacyInputEvents.watchInput(device.id, WatchButton.FIND_PHONE, 0)
+        }
+        return device to event.trigger
+    }
+
+    private fun toProfileControl(device: Device, trigger: Trigger): IdentifiedControl? = when (device.adapter) {
+        AndroidPhoneDevice.ref.adapter -> PadButton.phoneButtons.firstOrNull { it.name == trigger.control.value }
+            ?.let { IdentifiedControl.Controller(it) }
+        AndroidHidRegistrations.adapter -> PadButton.entries.firstOrNull { it.name == trigger.control.value }
+            ?.let { IdentifiedControl.Controller(it, device.id) }
+        LegacyDeviceRegistrations.gripAdapter -> SonyKey.entries.firstOrNull { it.name == trigger.control.value }
+            ?.let { IdentifiedControl.Grip(it) }
+        LegacyDeviceRegistrations.watchAdapter -> when (trigger.control.value) {
+            WatchButton.LOWER_RIGHT.name -> IdentifiedControl.Watch.SHORT_PRESS
+            WatchButton.LOWER_LEFT.name -> IdentifiedControl.Watch.CNCT
+            WatchButton.FIND_PHONE.name -> IdentifiedControl.Watch.FIND
+            else -> null
+        }
+        GadgetbridgeRegistration.ref.adapter -> GadgetbridgeGesture.entries.firstOrNull {
+            GadgetbridgeRegistration.input(device.id, it, 0).trigger == trigger
+        }?.let { IdentifiedControl.Gadgetbridge(it) }
+        else -> null
+    }
+
+    private fun deviceProfileSummary(service: BridgeService, device: Device, trigger: Trigger): String {
+        val control = toProfileControl(device, trigger) ?: return "Unassigned"
+        return if (control is IdentifiedControl.Grip) gripMappingSummary(service, control.key)
+        else profileAssignment(service, control)
+    }
+
+    private fun editDeviceProfileMapping(service: BridgeService, device: Device, trigger: Trigger) {
+        toProfileControl(device, trigger)?.let { editProfileAssignment(service, it) }
+    }
+
     fun assignIdentifiedControl(control: IdentifiedControl) {
         val service = connectedService() ?: return
+        val registered = registeredControl(service, control)
+        if (registered != null && service.supportsDeviceAssignments(registered.first)) {
+            deviceAssignments.chooseAction(registered.first, registered.second, control.label)
+        } else {
+            editProfileAssignment(service, control)
+        }
+    }
+
+    private fun editProfileAssignment(service: BridgeService, control: IdentifiedControl) {
         when (control) {
-            is IdentifiedControl.Controller -> editControllerAssignment(service, control.button)
+            is IdentifiedControl.Controller -> editControllerAssignment(service, control.button, control.device)
             is IdentifiedControl.Grip -> editIdentifiedGrip(service, control.key, service.identifiedSonyBank)
             is IdentifiedControl.Gadgetbridge -> {
                 val profile = service.activeRemoteProfile
@@ -635,9 +664,17 @@ internal class RemoteProfilePanel(
 
     fun identifiedAssignment(control: IdentifiedControl): String {
         val service = connectedService() ?: return ""
+        val registered = registeredControl(service, control)
+        if (registered != null && service.deviceAssignment(registered.second).isNotEmpty()) {
+            return deviceAssignments.summary(service, registered.first, registered.second)
+        }
+        return profileAssignment(service, control)
+    }
+
+    private fun profileAssignment(service: BridgeService, control: IdentifiedControl): String {
         return when (control) {
             is IdentifiedControl.Controller ->
-                service.controllerAssignmentSummary(control.button, includeRoutineDestinations = true) ?: "Unassigned"
+                service.controllerAssignmentSummary(control.button, includeRoutineDestinations = true, device = control.device) ?: "Unassigned"
             is IdentifiedControl.Grip -> service.identifiedSonyAssignment ?: "Complete the gesture to see its action."
             is IdentifiedControl.Gadgetbridge -> service.gadgetbridgeRoutine(control.gesture)?.let {
                 "${service.routineName(it)}\n${service.routineDestinations(it)}"
@@ -872,7 +909,9 @@ internal class RemoteProfilePanel(
                     previous = rows
                     rowsView.removeAllViews()
                     for ((name, status) in rows) {
-                        if (name.isNotBlank()) ui.add(rowsView, ui.text(name, bold = true), 12)
+                        if (name.isNotBlank()) {
+                            ui.add(rowsView, ui.text(name, bold = true), 12)
+                        }
                         ui.add(rowsView, ui.text(status, UiKit.Type.small, secondary = true), 2)
                     }
                 }
@@ -918,17 +957,6 @@ internal class RemoteProfilePanel(
             val player = service.mediaTarget?.let(service::mediaTargetLabel) ?: "Choose a player"
             add("Phone media · $player" to { pickMediaApp() })
             add("Desktop media · ${service.desktopTargetLabel}" to { pickComputer() })
-            if (service.active && service.desktopAddress != null) {
-                val linkLabel = when {
-                    service.desktopConnected -> "Disconnect computer"
-                    service.desktopConnecting -> "Cancel computer connection"
-                    else -> "Connect computer"
-                }
-                add(linkLabel to {
-                    if (service.desktopConnected || service.desktopConnecting) service.disconnectDesktop() else service.connectDesktop()
-                    render(service)
-                })
-            }
             add("Camera shutter · ${service.shutterAccess.label}" to { showShutterAccess(service) })
             add("Sony ride highlight · ${service.sonyRideMarkerKey?.label() ?: "Unassigned"}" to { editRideMarker(service) })
             if (service.remoteProfile == RemoteProfile.COMBINED) {
@@ -1164,13 +1192,7 @@ internal class RemoteProfilePanel(
             }
             Input.CONTROLLER -> {
                 val supported = if (saved) PadButton.entries.filterNot(PadButton::onScreen) else controllers.flatMap { AndroidGamepadInput.supportedButtons(it) }.distinct()
-                ui.add(content, ui.toggle("Controller actions paused") { checked ->
-                    if (checked != gamepadDryRun) {
-                        gamepadDryRun = checked
-                        preferences.edit().putBoolean("controller_dry_run", checked).apply()
-                        service.onGamepadModeChanged()
-                    }
-                }.apply { isChecked = gamepadDryRun }, 8)
+                ui.add(content, controllerPauseSwitch(service), 8)
                 for (button in supported) {
                     assignment(service.controllerAssignmentSummary(button) ?: "${button.label} → Unassigned") {
                         editControllerAssignment(service, button)
@@ -1356,7 +1378,9 @@ internal class RemoteProfilePanel(
             return
         }
         val profile = service.remoteProfile
-        if (profile == RemoteProfile.COMBINED) return
+        if (profile == RemoteProfile.COMBINED) {
+            return
+        }
         if (service.sonyTakeMacro(key) != null) {
             assignTakeMacro(service, key)
             return
@@ -1403,44 +1427,74 @@ internal class RemoteProfilePanel(
             service.sonyTakeMacro(key)?.let(service::routineName) ?: service.mediaMapping(key).label()
         }
 
-    private fun showTakeMacros() {
-        val service = connectedService() ?: return
-        val profileId = service.activeRemoteProfile.id
-        val rows = buildList<Pair<String, () -> Unit>> {
-            if (service.routineArmed) add("Cancel armed routine" to {
-                service.cancelArmedRoutine()
-                render(service)
-            })
-            for (take in service.routines) {
-                val name = service.routineName(take)
-                add("Edit $name" to { editTakeMacro(service, take) })
-                add("Run $name" to { chooseRoutineStart(service, take) })
-            }
-            add("When a Sony grip button is pressed" to {
-                if (service.remoteProfile == RemoteProfile.COMBINED && service.wholeGripRouting) {
-                    choose("Grip position", RockerMode.entries, null, RockerMode::label) { mode ->
-                        if (service.activeRemoteProfile.id == profileId && service.remoteProfile == RemoteProfile.COMBINED &&
-                            service.wholeGripRouting) chooseSonyRoutineButton(service, mode)
-                    }
-                } else chooseSonyRoutineButton(service)
-            })
-            if (service.casioWatchAddress != null) {
-                add("When Casio CNCT is held" to { editCasioHold(false) })
-                add("When Casio FIND is held" to { editCasioHold(true) })
-                add("When Casio is short-pressed" to { editCasioShort() })
-            }
-            add("When a gamepad button is pressed" to { openControllerAssignments(false) })
-            add("When a keyboard key is pressed" to { openControllerAssignments(true) })
+    private data class RoutineRow(val ref: RoutineRef, val name: String)
+
+    private lateinit var routineRows: LinearLayout
+    private lateinit var routineProfile: TextView
+    private lateinit var routinePageStatus: TextView
+    private lateinit var cancelRoutine: View
+    private lateinit var routineSharing: android.widget.Button
+    private var routinePageSnapshot: Pair<String, List<RoutineRow>>? = null
+
+    fun buildRoutines(parent: LinearLayout) {
+        ui.heading(parent, "Routines", "Run a saved routine or set when it starts.")
+        routineProfile = ui.text("", secondary = true)
+        ui.add(parent, routineProfile)
+        val create = ui.action("New routine", primary = true) {
+            connectedService()?.let { editTakeMacro(it, RoutineRef(UUID.randomUUID().toString())) }
         }
-        MaterialAlertDialogBuilder(activity).setTitle("Routines")
-            .setItems(rows.map { it.first }.toTypedArray()) { _, index ->
-                if (service.activeRemoteProfile.id == profileId) rows[index].second()
+        ui.add(parent, create, 8)
+        routinePageStatus = ui.text("", secondary = true).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        ui.add(parent, routinePageStatus, 8)
+        cancelRoutine = ui.action("Cancel armed routine") {
+            connectedService()?.let { service ->
+                service.cancelArmedRoutine()
+                renderRoutines(service)
             }
-            .setNeutralButton("New routine") { _, _ ->
-                if (service.activeRemoteProfile.id == profileId)
-                    editTakeMacro(service, RoutineRef(UUID.randomUUID().toString()))
+        }.apply { visibility = View.GONE }
+        ui.add(parent, cancelRoutine, 8)
+        routineRows = ui.column()
+        ui.add(parent, routineRows, 8)
+        routineSharing = ui.action("Routine sharing") {
+            val service = connectedService() ?: return@action
+            val profile = service.activeRemoteProfile
+            choose("Action and routine sharing", listOf(false, true), service.shareRoutinesAcrossRemotes,
+                { if (it) "Allow inputs to reuse actions and routines" else "Use one input control per action or routine" }) {
+                if (service.activeRemoteProfile == profile && !service.setShareRoutinesAcrossRemotes(it)) {
+                    Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_LONG).show()
+                }
+                renderRoutines(service)
             }
-            .setNegativeButton("Close", null).show()
+        }
+        ui.add(parent, routineSharing, 8)
+    }
+
+    fun renderRoutines(service: BridgeService) {
+        val profile = service.activeRemoteProfile
+        routineProfile.update("Profile · ${profile.name}")
+        val feedback = service.takeMacroFeedback
+        routinePageStatus.update(feedback)
+        routinePageStatus.visibility = if (feedback.isBlank()) View.GONE else View.VISIBLE
+        cancelRoutine.visibility = if (service.routineArmed) View.VISIBLE else View.GONE
+        routineSharing.update("Action sharing · ${if (service.shareRoutinesAcrossRemotes) "On" else "Off"}")
+        val entries = service.routines.map { RoutineRow(it, service.routineName(it)) }
+        val snapshot = profile.id to entries
+        if (routinePageSnapshot == snapshot) return
+        routinePageSnapshot = snapshot
+        routineRows.removeAllViews()
+        for ((take, name) in entries) {
+            val card = ui.card(routineRows, name)
+            fun current() = connectedService()?.takeIf {
+                it.activeRemoteProfile.id == profile.id && take in it.routines
+            }
+            ui.row(card, ui.action("Run") { current()?.let { chooseRoutineStart(it, take) } }
+                .apply { contentDescription = "Run $name" },
+                ui.action("Edit") { current()?.let { editTakeMacro(it, take) } }
+                    .apply { contentDescription = "Edit $name" })
+        }
     }
 
     private fun chooseRoutineStart(service: BridgeService, take: RoutineRef) {

@@ -200,7 +200,13 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
         val unavailable: () -> String?,
     )
 
-    private class Run(val name: String, val steps: List<Step>, var trigger: Trigger?, val onSuccess: () -> Unit) {
+    private class Run(
+        val name: String,
+        val steps: List<Step>,
+        var trigger: Trigger?,
+        val onFinished: (TargetDelivery) -> Unit,
+        val onSuccess: () -> Unit,
+    ) {
         val results = mutableListOf<Pair<Long, TargetDelivery>>()
         var waiting: Step? = null
         var stepStartedAt = 0L
@@ -213,9 +219,15 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
     val executing get() = run != null && !armed
     val awaitingRecordingChange get() = run?.trigger?.recordingChange != null
 
-    fun start(name: String, steps: List<Step>, trigger: Trigger? = null, onSuccess: () -> Unit = {}): Boolean {
+    fun start(
+        name: String,
+        steps: List<Step>,
+        trigger: Trigger? = null,
+        onFinished: (TargetDelivery) -> Unit = {},
+        onSuccess: () -> Unit = {},
+    ): Boolean {
         if (run != null || steps.isEmpty()) return false
-        val current = Run(name, steps.toList(), trigger, onSuccess)
+        val current = Run(name, steps.toList(), trigger, onFinished, onSuccess)
         run = current
         if (trigger == null) tick() else report(current, "Armed · ${trigger.description}")
         return true
@@ -237,8 +249,7 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
                 else -> trigger.unavailable()
             }
             if (missed != null) {
-                run = null
-                report(current, "Missed · $missed", skipped = true)
+                missConnection(current, missed)
                 return
             }
             current.trigger = null
@@ -295,6 +306,19 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
         if (stopped || !hasMore) run = null
         report(current, "", skipped = stopped)
         if (!hasMore && current.results.all { it.second.accepted }) current.onSuccess()
+        if (stopped || !hasMore) current.onFinished(routineDelivery(current))
+    }
+
+    private fun routineDelivery(current: Run): TargetDelivery {
+        val states = current.results.map { it.second.state }
+        return when {
+            states.any { it == State.UNKNOWN || it == State.WAITING } ->
+                TargetDelivery(State.UNKNOWN, "A routine step could not be confirmed. See Routines.")
+            current.results.size != current.steps.size || State.FAILED in states ->
+                TargetDelivery.failed("The routine ended with failed or skipped steps. See Routines.")
+            State.SENT in states -> TargetDelivery.sent("Routine finished. Some steps report delivery only.")
+            else -> TargetDelivery(State.ACKNOWLEDGED, "All routine steps were confirmed.")
+        }
     }
 
     fun cameraConnectionChanged(link: RoutineCameraLink = RoutineCameraLink.PRIMARY) {
@@ -333,6 +357,7 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
     private fun missConnection(current: Run, reason: String) {
         run = null
         report(current, "Missed · $reason", skipped = true)
+        current.onFinished(TargetDelivery.failed(reason))
     }
 
     fun cancel(reason: String) {
@@ -344,13 +369,16 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
             current.results += durationMs to if (cancelStep(step)) delivery else cleanupFailed(delivery)
         }
         report(current, if (current.trigger == null) reason else "Canceled · $reason", skipped = true)
+        current.onFinished(if (current.results.isEmpty()) TargetDelivery.failed(reason)
+            else TargetDelivery(State.UNKNOWN, "Routine interrupted. See Routines."))
     }
 
     fun clear() {
-        val waiting = run?.waiting
+        val current = run
         run = null
-        waiting?.let(::cancelStep)
+        current?.waiting?.let(::cancelStep)
         summary = ""
+        current?.onFinished(TargetDelivery(State.UNKNOWN, "Routine interrupted."))
     }
 
     private fun cancelStep(step: Step): Boolean = try {

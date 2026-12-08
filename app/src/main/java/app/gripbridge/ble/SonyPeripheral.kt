@@ -65,8 +65,9 @@ class SonyPeripheral(
             !pairingGate.isOpen(SystemClock.elapsedRealtime())
     }
     val hasSavedPeer get() = prefs.contains("trusted")
+    internal val savedPeerAddress get() = prefs.getString("trusted", null)
     val savedPeerBondState: Int? get() {
-        val saved = prefs.getString("trusted", null) ?: return null
+        val saved = savedPeerAddress ?: return null
         return try { adapter?.getRemoteDevice(saved)?.bondState }
             catch (_: SecurityException) { null } catch (_: IllegalArgumentException) { null }
     }
@@ -80,6 +81,7 @@ class SonyPeripheral(
     private var advertisementFailures = 0
     private val advertiseAgain = Runnable { advertise() }
     var localName = ""; private set
+    var changingPairingName = false; private set
 
     fun start(useSonyName: Boolean) {
         if (enabled) return
@@ -92,6 +94,28 @@ class SonyPeripheral(
             try { openServer() } catch(e: Exception) { log("Sony GATT startup failed: ${e.message}"); state("GATT startup failed; stop and retry",false,false) }
         },{ message -> if(enabled && token==generation) { log(message);state("Name change failed; stop and retry",false,false) } })
     }
+    fun changePairingName(useSonyName: Boolean, ready: () -> Unit, failed: (String) -> Unit): Boolean {
+        if (!enabled || !serviceReady || central != null || changingPairingName ||
+            pairingGate.isOpen(SystemClock.elapsedRealtime())) return false
+        stopAdvertising()
+        changingPairingName = true
+        val token = generation
+        names.start(useSonyName, onNameReady@{ name ->
+            if (!enabled || token != generation) return@onNameReady
+            localName = name
+            changingPairingName = false
+            advertisementFailures = 0
+            ready()
+        }, onFailure@{ message ->
+            if (!enabled || token != generation) return@onFailure
+            changingPairingName = false
+            advertisementFailures = 0
+            advertise()
+            failed(message)
+        })
+        return true
+    }
+
     internal fun refreshReconnectAdvertisement() {
         check(enabled && serviceReady && central == null && savedPeerBonded) {
             "A disconnected, paired grip is required."
@@ -137,7 +161,7 @@ class SonyPeripheral(
         state("Registering FF00 service",false,false)
     }
     private fun advertise() {
-        if (!enabled || !serviceReady || central != null || advertising || activeCallback != null) return
+        if (!enabled || !serviceReady || changingPairingName || central != null || advertising || activeCallback != null) return
         handler.removeCallbacks(advertiseAgain)
         val advertiser = try { adapter?.bluetoothLeAdvertiser }
         catch (_: SecurityException) {
@@ -482,6 +506,7 @@ class SonyPeripheral(
     }
     fun hasNameJournal() = prefs.contains("original_name")
     fun stop() {
+        changingPairingName = false
         enabled = false; serviceReady = false; generation++; gattReceipts.stop(); pairingRevision++; pairingGate.close()
         try { stopAdvertising() } catch (_: SecurityException) { log("Permission lost; advertiser cleanup delegated to Android") }
         try { central?.let { server?.cancelConnection(it) } } catch (_: SecurityException) { log("Permission lost; central disconnect delegated to Android") }

@@ -10,7 +10,8 @@
     <item type="id" name="nav_control" />
     <item type="id" name="nav_gallery" />
     <item type="id" name="nav_remote" />
-    <item type="id" name="nav_sessions" />
+    <item type="id" name="nav_routines" />
+    <item type="id" name="open_ride_sessions" />
     <item type="id" name="nav_settings" />
     <item type="id" name="main_navigation" />
     <item type="id" name="main_page_selector" />

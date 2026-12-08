@@ -188,7 +188,8 @@ class OnboardingActivity : OpenGripActivity() {
             }
             Page.PERMISSIONS -> buildPermissions()
             Page.START -> {
-                ui.add(body, ui.action("Choose a device", primary = true) { finishTour(CONNECT) }, 16)
+                ui.add(body, ui.action("Set up Sony grip and DJI camera", primary = true) { finishTour(SONY_DJI) }, 16)
+                ui.add(body, ui.action("Choose a device") { finishTour(CONNECT) }, 8)
                 ui.add(body, ui.action("Import a profile") { finishTour(IMPORT) }, 8)
             }
         }
@@ -246,6 +247,7 @@ class OnboardingActivity : OpenGripActivity() {
         const val COMPLETE = "onboarding_complete"
         const val DESTINATION = "onboarding_destination"
         const val CONNECT = "connect"
+        const val SONY_DJI = "sony_dji"
         const val IMPORT = "import"
         const val EXPLORE = "explore"
     }

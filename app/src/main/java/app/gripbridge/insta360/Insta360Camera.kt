@@ -25,13 +25,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** Insta360 OSC over a user-joined camera hotspot. Every socket stays on that Wi-Fi link. */
-internal class Insta360Camera(private val connectivity: ConnectivityManager) : AutoCloseable {
+internal class Insta360Camera(
+    private val connectivity: ConnectivityManager,
+    private val onVerifiedConnection: () -> Unit,
+) : AutoCloseable {
     private data class Link(val network: Network, val client: OkHttpClient, val key: String)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private var operation: Operation? = null
     private var link: Link? = null
     var status = "Join the X4’s Wi-Fi in Android Settings, then check the connection."
+        get() = if (link != null && key == null) "Camera Wi-Fi disconnected. Rejoin the X4’s Wi-Fi."
+            else field
         private set
     val key get() = link?.takeIf { onCameraNetwork(it.network) }?.key
     val busy get() = operation != null
@@ -62,7 +67,10 @@ internal class Insta360Camera(private val connectivity: ConnectivityManager) : A
         }) { result ->
             val identity = result.getOrNull()?.takeIf { onCameraNetwork(network) }
             link = identity?.let { Link(network, client, it) }
-            if (link != null) readyAtNanos = SystemClock.elapsedRealtimeNanos()
+            if (link != null) {
+                readyAtNanos = SystemClock.elapsedRealtimeNanos()
+                onVerifiedConnection()
+            }
             status = if (identity != null) "Insta360 X4 connected"
                 else result.exceptionOrNull()?.message ?: "Camera Wi-Fi disconnected."
         }

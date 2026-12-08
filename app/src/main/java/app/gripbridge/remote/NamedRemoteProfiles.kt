@@ -9,6 +9,8 @@ import app.gripbridge.core.RemoteProfile
 import app.gripbridge.core.RoutineOrder
 import app.gripbridge.core.TakeMacro
 import app.gripbridge.core.assignableRemoteKeys
+import app.gripbridge.interop.ControllerAssignmentSlot
+import app.gripbridge.interop.DeviceAssignments
 import java.util.UUID
 
 internal class NamedRemoteProfiles(
@@ -43,6 +45,15 @@ internal class NamedRemoteProfiles(
     private var currentSettings = settingsFor(active)
     val settings get() = currentSettings
 
+    fun savedComputers(): Map<String, String> = buildMap {
+        for (profile in profiles.filterNot { it == active } + active) {
+            val settings = settingsFor(profile)
+            val address = settings.getString("desktop_target", null) ?: continue
+            val name = settings.getString("desktop_target_name", null) ?: "Saved computer"
+            put(address, name)
+        }
+    }
+
     private fun settingsFor(profile: Profile) = if (profile.id.isEmpty()) defaults else openSettings(profile.id)
 
     fun nameError(name: String, exceptId: String? = null): String? = when {
@@ -53,7 +64,8 @@ internal class NamedRemoteProfiles(
 
     fun createCopy(name: String): Boolean {
         val values = settings.all
-        val keys = PortableRemoteProfile.settingKeys(values) + setOf("desktop_target", "desktop_target_name")
+        val keys = PortableRemoteProfile.settingKeys(values) + setOf("desktop_target", "desktop_target_name") +
+            ControllerAssignmentSlot.overrides(values).flatMap { it.keys } + DeviceAssignments.localKeys(values)
         return create(name, values.filterKeys(keys::contains))
     }
 

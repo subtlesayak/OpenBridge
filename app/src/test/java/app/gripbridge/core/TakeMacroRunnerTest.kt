@@ -4,6 +4,43 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TakeMacroRunnerTest {
+    @Test fun assignmentReceivesTheTerminalResultAndDistinguishesSendFromConfirmation() {
+        var finishSecond: ((TargetDelivery) -> Unit)? = null
+        val outcomes = mutableListOf<TargetDelivery.State>()
+        val runner = TakeMacroRunner({ 0L }) {}
+        val steps = listOf(
+            TakeMacroRunner.Step("First", MacroStepPolicy(1)) { _, finish ->
+                finish(TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "done"))
+            },
+            TakeMacroRunner.Step("Second", MacroStepPolicy(1)) { _, finish -> finishSecond = finish },
+        )
+        assertTrue(runner.start("Two steps", steps, onFinished = { outcomes += it.state }))
+        assertTrue(outcomes.isEmpty())
+        runner.tick()
+        assertTrue(outcomes.isEmpty())
+        checkNotNull(finishSecond)(TargetDelivery.sent("sent"))
+        assertEquals(listOf(TargetDelivery.State.SENT), outcomes)
+        checkNotNull(finishSecond)(TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "late"))
+        assertEquals(listOf(TargetDelivery.State.SENT), outcomes)
+    }
+
+    @Test fun interruptionSettlesTheAssignmentOnceWithoutReplayingItsStep() {
+        var completion: ((TargetDelivery) -> Unit)? = null
+        val outcomes = mutableListOf<TargetDelivery.State>()
+        var canceled = 0
+        val runner = TakeMacroRunner({ 0L }) {}
+        val step = TakeMacroRunner.Step("Step", MacroStepPolicy(1), cancel = { canceled++ }) { _, finish ->
+            completion = finish
+        }
+        assertTrue(runner.start("Test", listOf(step), onFinished = { outcomes += it.state }))
+        assertFalse(runner.start("Feedback loop", listOf(step)))
+        runner.cancel("Disconnected")
+        checkNotNull(completion)(TargetDelivery.sent("late"))
+        runner.tick()
+        assertEquals(1, canceled)
+        assertEquals(listOf(TargetDelivery.State.UNKNOWN), outcomes)
+    }
+
     @Test fun recordingTriggerIgnoresInitialStateAndRequiresAContinuousFreshCamera() {
         var time = 0L
         var sends = 0

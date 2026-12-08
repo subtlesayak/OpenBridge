@@ -173,7 +173,7 @@ internal class AndroidMediaOutput(context: Context) {
         session: MediaSession.Token? = if (action == MediaMappingAction.RESUME_LAST) null else routineTargetSession(target),
     ): () -> TargetDelivery {
         if (action == MediaMappingAction.RESUME_LAST) return { sendSystemMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY) }
-        if (target == null) return { TargetDelivery.failed("Choose an Android media app in Remote.") }
+        if (target == null) return { TargetDelivery.failed("Choose a player in Devices → Outputs.") }
         if (session == null) {
             return { TargetDelivery.failed("Selected media app had no unique active session when the routine started.") }
         }
@@ -223,7 +223,7 @@ internal class AndroidMediaOutput(context: Context) {
         val canStart = expectedSession == null &&
             action in setOf(MediaMappingAction.PLAY, MediaMappingAction.PLAY_PAUSE)
         if (target == null) {
-            if (!canStart) return TargetDelivery.failed("Choose an Android media app in Remote.")
+            if (!canStart) return TargetDelivery.failed("Choose a player in Devices → Outputs.")
             val key = if (action == MediaMappingAction.PLAY) KeyEvent.KEYCODE_MEDIA_PLAY
                 else KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
             return sendSystemMediaKey(key)

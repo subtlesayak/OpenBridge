@@ -9,6 +9,7 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import app.gripbridge.gallery.net.CameraWifiAccess
+import app.gripbridge.interop.WifiCameraKind
 import app.gripbridge.ui.UiKit
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -21,6 +22,7 @@ internal class SonyWifiPanel(
     private lateinit var diagnostics: TextView
     private lateinit var connect: Button
     private lateinit var refresh: Button
+    private lateinit var forget: Button
     private var pendingCredentials: SonyWifiQr? = null
     private val permission = activity.registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val credentials = pendingCredentials
@@ -70,6 +72,12 @@ internal class SonyWifiPanel(
             render(link)
         }.apply { visibility = View.GONE }
         ui.add(card, refresh, 8)
+        forget = ui.action("Forget saved Sony cameras") {
+            val current = service() ?: return@action
+            current.forgetSonyWifiCameras()
+            render(current.sonyWifi, saved = false)
+        }.apply { visibility = View.GONE }
+        ui.add(card, forget, 8)
     }
 
     fun close() {
@@ -90,12 +98,13 @@ internal class SonyWifiPanel(
         service()?.sonyWifi?.setPanelMessage(message)
     }
 
-    fun render(link: SonyRemoteConnection) {
+    fun render(link: SonyRemoteConnection, saved: Boolean = service()?.registeredDevices()?.hasAdapter(WifiCameraKind.SONY.adapter) == true) {
         if (status.text.toString() != link.status) status.text = link.status
         if (diagnostics.text.toString() != link.diagnostics) diagnostics.text = link.diagnostics
         diagnostics.visibility = if (link.diagnostics.isEmpty()) View.GONE else View.VISIBLE
         val label = if (link.active) "Disconnect Sony camera" else "Scan Sony camera QR"
         if (connect.text.toString() != label) connect.text = label
         refresh.visibility = if (link.canRefresh) View.VISIBLE else View.GONE
+        forget.visibility = if (saved && !link.active) View.VISIBLE else View.GONE
     }
 }

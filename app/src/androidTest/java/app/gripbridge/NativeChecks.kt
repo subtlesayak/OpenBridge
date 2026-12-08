@@ -18,6 +18,7 @@ class NativeChecks:Instrumentation() {
     private var gamepadMediaProbe = false
     private var mappingSoundProbe = false
     private var rideRoutineTimestampProbe = false
+    private var primaryNavigationProbe = false
     private var desktopLinkCleanupProbe = false
     private var sonyRoutineProbe = false
     private var gadgetbridgeRefreshProbe = false
@@ -42,6 +43,7 @@ class NativeChecks:Instrumentation() {
         gamepadMediaProbe = arguments?.getString("gamepadMediaProbe") == "true"
         mappingSoundProbe = arguments?.getString("mappingSoundProbe") == "true"
         rideRoutineTimestampProbe = arguments?.getString("rideRoutineTimestampProbe") == "true"
+        primaryNavigationProbe = arguments?.getString("primaryNavigationProbe") == "true"
         desktopLinkCleanupProbe = arguments?.getString("desktopLinkCleanupProbe") == "true"
         sonyRoutineProbe = arguments?.getString("sonyRoutineProbe") == "true"
         gadgetbridgeRefreshProbe = arguments?.getString("gadgetbridgeRefreshProbe") == "true"
@@ -76,6 +78,8 @@ class NativeChecks:Instrumentation() {
             JUnitCore.runClasses(app.gripbridge.remote.GadgetbridgeRefreshProbe::class.java)
         } else if (appShortcutProbe) {
             JUnitCore.runClasses(app.gripbridge.remote.AppShortcutProbe::class.java)
+        } else if (primaryNavigationProbe) {
+            JUnitCore.runClasses(PrimaryNavigationProbe::class.java)
         } else if (rideRoutineTimestampProbe) {
             JUnitCore.runClasses(app.gripbridge.sessions.RideRoutineTimestampProbe::class.java)
         } else if (mappingSoundProbe) {

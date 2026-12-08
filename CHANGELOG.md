@@ -1,5 +1,15 @@
 # Changelog
 
+## Code132 device assignments preview · 2026-12-08
+
+- Find input and output devices through a shared discovery screen. Saved devices report their controls and compatible actions in Assignments.
+- Assign one control to multiple outputs. Each output reports its own result, including a disconnected target.
+- Use the same picker for phone buttons, native phone actions, saved routines, camera actions and media controls. Test a button identifies controls with assignments paused.
+- Inspect nearby Bluetooth Low Energy advertisements and exposed service details from Settings. Notification observation remains experimental.
+- Open Routines from the main navigation and Ride sessions from Settings.
+
+OpenBridge previews use Android package `app.gripbridge`. This build uses version code 132 and supports Android 12 and newer.
+
 ## Code130 input and routine reliability preview · 2026-12-04
 
 - Test a button shows each routine action and its destination. Clickers that Android reports as non-alphabetic keyboards can map Enter and Space separately.

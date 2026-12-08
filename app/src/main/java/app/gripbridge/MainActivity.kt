@@ -5,6 +5,9 @@ import android.app.*
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.*
+import android.content.res.ColorStateList
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.hardware.input.InputManager
 import android.media.RingtoneManager
 import android.net.Uri
@@ -18,12 +21,24 @@ import app.gripbridge.core.*
 import app.gripbridge.ui.UiKit
 import app.gripbridge.ui.DeviceConnectionsPanel
 import app.gripbridge.ui.CasioSetupPanel
+import app.gripbridge.interop.AndroidDeviceDiscovery
+import app.gripbridge.interop.AndroidDeviceDiscovery.Setup
+import app.gripbridge.interop.AndroidHidRegistrations
+import app.gripbridge.interop.Device
+import app.gripbridge.interop.DeviceRole
+import app.gripbridge.interop.DiscoveredDevice
+import app.gripbridge.interop.LegacyDeviceRegistrations
+import app.gripbridge.interop.WifiCameraKind
+import app.gripbridge.ui.DeviceDiscoveryPanel
+import app.gripbridge.ui.BleInspectorPanel
 import app.gripbridge.remote.RemoteProfilePanel
 import app.gripbridge.sessions.RideSessionService
 import app.gripbridge.sessions.RideSessionsPanel
 import app.gripbridge.remote.PortableRemoteProfile
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.IntentCompat
+import androidx.core.content.ContextCompat
 import kotlin.concurrent.thread
 import app.gripbridge.remote.AndroidGamepadInput
 import app.gripbridge.gallery.CameraSessionOwnership
@@ -44,6 +59,7 @@ import com.google.android.material.navigation.NavigationBarView
 class MainActivity : OpenGripActivity() {
     private lateinit var insta360Status: TextView
     private lateinit var insta360Connect: Button
+    private lateinit var insta360Forget: Button
     private lateinit var insta360Actions: LinearLayout
     private val insta360Permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val missing = app.gripbridge.gallery.net.CameraWifiAccess.missing(this)
@@ -64,8 +80,17 @@ class MainActivity : OpenGripActivity() {
     private var selectedPage = "Bridge"
     private enum class DeviceSection(val label: String) { INPUTS("Inputs"), OUTPUTS("Outputs") }
     private var deviceSection = DeviceSection.INPUTS
+    private lateinit var devicesScroll: ScrollView
+    private lateinit var gripSetupCard: View
+    private lateinit var gripSetupStatus: TextView
+    private lateinit var gripSetupNext: Button
+    private var gripSetupActive = false
+    private var gripSetupListening = false
+    private var gripSetupVerified = false
+    private var gripSetupAction: (() -> Unit)? = null
     private enum class OutputSetup(val label: String) {
         COMPUTER("Laptop media (Bluetooth HID)"),
+        PHONE_AUDIO("Bluetooth speaker or headphones"),
         DJI("DJI camera"),
         SONY("Sony Wi-Fi camera"),
         X4("Insta360 X4"),
@@ -84,18 +109,23 @@ class MainActivity : OpenGripActivity() {
     private var scrollingOwnershipHint: LinearLayout? = null
     private var cameraModeDialog: AlertDialog? = null
     private var navigation: BottomNavigationView? = null
+    private var syncingNavigation = false
+    private val rideBack = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = selectPage("Activity")
+    }
     private var pageSelector: MaterialButton? = null
     private data class Destination(val id: Int, val label: String, val icon: Int)
     private val destinations = linkedMapOf(
         "Bridge" to Destination(R.id.nav_control, "Devices", R.drawable.ic_control),
-        "Buttons" to Destination(R.id.nav_remote, "Remote", R.drawable.ic_remote),
-        "Sessions" to Destination(R.id.nav_sessions, "Sessions", R.drawable.ic_sessions),
+        "Buttons" to Destination(R.id.nav_remote, "Assignments", R.drawable.ic_remote),
+        "Routines" to Destination(R.id.nav_routines, "Routines", R.drawable.ic_sessions),
         "Activity" to Destination(R.id.nav_settings, "Settings", R.drawable.ic_settings),
     )
     private lateinit var bridgeToggle: MaterialButton
     private lateinit var ownershipHint: TextView
-    private lateinit var heroTitle: TextView
-    private lateinit var heroHint: TextView
+    private lateinit var djiControls: LinearLayout
+    private lateinit var cameraState: TextView
+    private lateinit var cameraStateHint: TextView
     private lateinit var cameraFacts: TextView
     private lateinit var cameraDetails: TextView
     private lateinit var firmwareDetails: TextView
@@ -108,7 +138,6 @@ class MainActivity : OpenGripActivity() {
     private lateinit var sonyPairingHint: TextView
     private lateinit var sonyPairingCountdown: TextView
     private lateinit var djiStatus: TextView
-    private lateinit var authorization: TextView
     private lateinit var savedName: TextView
     private lateinit var cameraHint: TextView
     private lateinit var sleepCamera: Button
@@ -127,7 +156,7 @@ class MainActivity : OpenGripActivity() {
     private lateinit var photoMode: Button
     private lateinit var videoMode: Button
     private lateinit var pairRemote: Button
-    private lateinit var nameConsent: CompoundButton
+    private lateinit var sonyPairingNameButton: Button
     private lateinit var sonyBondRecovery: CompoundButton
     private lateinit var autoConnect: CompoundButton
     private lateinit var extended: CompoundButton
@@ -217,10 +246,10 @@ class MainActivity : OpenGripActivity() {
     private val onboarding = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) {
             when (result.data?.getStringExtra(OnboardingActivity.DESTINATION)) {
+                OnboardingActivity.SONY_DJI -> startGripSetup()
                 OnboardingActivity.CONNECT -> {
                     selectPage("Bridge")
-                    showDeviceSection(DeviceSection.INPUTS)
-                    showInputConnections()
+                    showAddDevice()
                 }
                 OnboardingActivity.IMPORT -> {
                     selectPage("Buttons")
@@ -435,8 +464,8 @@ class MainActivity : OpenGripActivity() {
             service = null
             gamepadInput?.cutover()
             updateBridgeHeader()
-            heroTitle.text = "Service disconnected"
-            heroHint.text = "Reopen OpenBridge to reconnect."
+            djiControls.visibility = View.GONE
+            cameraHint.text = "Service disconnected. Reopen OpenBridge to reconnect."
         }
     }
     private fun startupLog(message: String) {
@@ -462,7 +491,6 @@ class MainActivity : OpenGripActivity() {
                 // Existing users already explicitly opted in during successful Sony setup.
                 preferences.edit().putBoolean("sony_name",true).apply()
             }
-            nameConsent.isChecked = preferences.getBoolean("sony_name",false)
         } finally { syncing = previous }
     }
     override fun onCreate(state: Bundle?) {
@@ -471,6 +499,8 @@ class MainActivity : OpenGripActivity() {
         ui = UiKit(this)
         selectedPage = state?.getString("page") ?: "Bridge"
         sonyInputRequested = state?.getBoolean("sony_input_requested") ?: false
+        gripSetupActive = state?.getBoolean("grip_setup_active") ?: false
+        gripSetupVerified = state?.getBoolean("grip_setup_verified") ?: false
         val savedDeviceSection = state?.getString("devices_section")
         deviceSection = when (savedDeviceSection) {
             "CAMERA", DeviceSection.OUTPUTS.name -> DeviceSection.OUTPUTS
@@ -536,26 +566,32 @@ class MainActivity : OpenGripActivity() {
         root.addView(content,LinearLayout.LayoutParams(-1,0,1f))
         fun addPage(name: String, build: (LinearLayout) -> Unit) {
             val (scroll, body) = ui.page()
-            pages[name] = scroll
+            val page = if (name == "Bridge") buildDevicePage(scroll) else scroll
+            pages[name] = page
             pageBodies[name] = body
             build(body)
-            content.addView(scroll,FrameLayout.LayoutParams(-1,-1))
+            content.addView(page, FrameLayout.LayoutParams(-1, -1))
         }
-        addPage("Bridge", ::buildDevices)
-        addPage("Buttons", ::buildButtons)
-        addPage("Sessions") { rideSessions = RideSessionsPanel(this, ui, it, state) { service } }
-        addPage("Activity", ::buildActivity)
+        addPage("Bridge", build = ::buildDevices)
+        addPage("Buttons", build = ::buildButtons)
+        addPage("Routines", build = remoteProfiles::buildRoutines)
+        addPage("Sessions") {
+            ui.add(it, ui.action("Back to Settings") { selectPage("Activity") })
+            rideSessions = RideSessionsPanel(this, ui, it, state) { service }
+        }
+        addPage("Activity", build = ::buildActivity)
+        onBackPressedDispatcher.addCallback(this, rideBack)
         addNavigation(root, usePageMenu)
         setContentView(root)
         gamepadInput = AndroidGamepadInput(
             getSystemService(InputManager::class.java),
-            button = { device, button, eventUptimeMs ->
-                if (learningGamepad || !remoteProfiles.gamepadDryRun)
-                    service?.acceptGamepad(device, button, remoteProfiles.gamepadDryRun, eventUptimeMs)
+            button = { name, descriptor, button, eventUptimeMs ->
+                if (learningGamepad || !remoteProfiles.gamepadDryRun) service?.let { bridge ->
+                    bridge.acceptHidGamepad(name, descriptor, button, remoteProfiles.gamepadDryRun, eventUptimeMs)
+                }
             },
-            intercept = { button ->
-                learningGamepad || (!remoteProfiles.gamepadDryRun && service?.active == true &&
-                    service?.gamepadAction(button) != PadAction.UNASSIGNED)
+            intercept = { descriptor, button ->
+                learningGamepad || (!remoteProfiles.gamepadDryRun && service?.capturesControllerButton(descriptor, button) == true)
             },
             observe = { service?.observeGamepad(it) },
             disconnected = { service?.stopGamepadInput() },
@@ -598,7 +634,10 @@ class MainActivity : OpenGripActivity() {
             for (destination in destinations.values) {
                 menu.add(0, destination.id, Menu.NONE, destination.label).setIcon(destination.icon)
             }
-            setOnItemSelectedListener { selectDestination(it.itemId, updateNavigation = false) }
+            setOnItemSelectedListener { syncingNavigation || selectDestination(it.itemId, updateNavigation = false) }
+            setOnItemReselectedListener {
+                if (selectedPage == "Sessions") selectDestination(it.itemId, updateNavigation = false)
+            }
         }
         navigation = bar
         root.addView(bar, LinearLayout.LayoutParams(-1, -2))
@@ -609,7 +648,7 @@ class MainActivity : OpenGripActivity() {
             for ((page, destination) in destinations) {
                 menu.add(0, destination.id, Menu.NONE, destination.label).apply {
                     isCheckable = true
-                    isChecked = page == selectedPage
+                    isChecked = page == navigationPage()
                 }
             }
             menu.setGroupCheckable(0, true, true)
@@ -624,9 +663,59 @@ class MainActivity : OpenGripActivity() {
         return true
     }
     private lateinit var casioSetup: CasioSetupPanel
+    private val deviceDiscovery by lazy { DeviceDiscoveryPanel<Setup>(this, ui) }
+    private val discoverySources by lazy { AndroidDeviceDiscovery(this) }
+    private val bleInspector by lazy { BleInspectorPanel(this, ui) }
+    private fun missingInspectorPermissions() = listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        .filter { ContextCompat.checkSelfPermission(this, it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
+    private val inspectorPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (missingInspectorPermissions().isEmpty()) bleInspector.show()
+        else Toast.makeText(this, "Allow Nearby devices in Android settings to use the Bluetooth inspector.", Toast.LENGTH_LONG).show()
+    }
+
+    private fun openBleInspector() {
+        val missing = missingInspectorPermissions()
+        if (missing.isEmpty()) bleInspector.show() else inspectorPermissions.launch(missing.toTypedArray())
+    }
 
     private fun showCasioSetup() {
         service?.let(casioSetup::show)
+    }
+
+    private fun buildDevicePage(scroll: ScrollView): View {
+        devicesScroll = scroll
+        val buttonSize = ui.dp(56)
+        val buttonMargin = ui.dp(16)
+        scroll.setPadding(0, 0, 0, buttonSize + buttonMargin)
+        val title = ui.text("Devices", UiKit.Type.title, bold = true).apply {
+            isAccessibilityHeading = true
+            val alignment = ui.dp(20) + ui.dp((resources.configuration.screenWidthDp - 720).coerceAtLeast(0) / 2)
+            setPaddingRelative(alignment, ui.dp(4), alignment, ui.dp(4))
+        }
+        val add = ImageButton(this).apply {
+            contentDescription = "Add devices"
+            tooltipText = contentDescription
+            scaleType = ImageView.ScaleType.CENTER
+            setImageResource(R.drawable.ic_add)
+            imageTintList = ColorStateList.valueOf(ui.tone.onAccent)
+            background = RippleDrawable(
+                ColorStateList.valueOf(ui.tone.onAccent and 0x00ffffff or 0x33000000),
+                GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(ui.tone.accent) },
+                null,
+            )
+            setOnClickListener { showAddDevice() }
+        }
+        val content = FrameLayout(this).apply {
+            addView(scroll, FrameLayout.LayoutParams(-1, -1))
+            addView(add, FrameLayout.LayoutParams(buttonSize, buttonSize, Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = buttonMargin
+                bottomMargin = buttonMargin
+            })
+        }
+        return ui.column().apply {
+            addView(title, LinearLayout.LayoutParams(-1, -2))
+            addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
     }
 
     private fun buildDevices(body: LinearLayout) {
@@ -634,13 +723,20 @@ class MainActivity : OpenGripActivity() {
             chooseWatch = { remoteProfiles.pickWatch() },
             assignWatchButton = { remoteProfiles.assignIdentifiedControl(it) },
             describeAssignment = { remoteProfiles.identifiedAssignment(it) })
-        ui.heading(body, "Devices", "Connect and manage your inputs and outputs.")
         val configuration = resources.configuration
         val stacked = configuration.screenWidthDp < 200 * configuration.fontScale
         val selector = LinearLayout(this).apply {
             orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         }
         ui.add(body, selector, 8)
+        val setup = ui.card(body, "Sony grip and DJI camera")
+        gripSetupCard = (setup.parent as View).apply { visibility = View.GONE }
+        gripSetupStatus = ui.text("", secondary = true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        ui.add(setup, gripSetupStatus)
+        gripSetupNext = ui.action("Start bridge", primary = true) { gripSetupAction?.invoke() }
+        ui.row(setup, gripSetupNext, ui.action("Exit setup") { finishGripSetup() })
         for (section in DeviceSection.entries) {
             val button = ui.action(section.label) { showDeviceSection(section) }.apply {
                 isCheckable = true
@@ -656,9 +752,7 @@ class MainActivity : OpenGripActivity() {
             deviceSections[section] = button to content
         }
         val inputs = deviceSections.getValue(DeviceSection.INPUTS).second
-        ui.add(inputs, ui.action("Choose a device", primary = true, onClick = ::showInputConnections))
         val outputs = deviceSections.getValue(DeviceSection.OUTPUTS).second
-        ui.add(outputs, ui.action("Add output", primary = true, onClick = ::showOutputSetup))
         buildCameraOutputs(outputs)
         deviceConnections = DeviceConnectionsPanel(this, ui, inputs, outputs,
             bridge = { service },
@@ -670,9 +764,11 @@ class MainActivity : OpenGripActivity() {
                 remoteProfiles.openControllerAssignments(keyboard)
             },
             chooseComputer = { remoteProfiles.pickComputer() },
+            computerPairing = { remoteProfiles.showLaptopControls() },
             choosePlayer = { remoteProfiles.pickMediaApp() },
             startBridge = ::beginBridge,
-            testGadgetbridge = ::startGadgetbridgeTest)
+            testGadgetbridge = ::startDeviceInputTest,
+            showHidControls = ::showHidControls)
         outputSetup?.let(::prioritizeOutputSetup)
         showDeviceSection(deviceSection)
     }
@@ -687,24 +783,76 @@ class MainActivity : OpenGripActivity() {
             views.first.isChecked = key == section
             views.second.visibility = if (key == section) View.VISIBLE else View.GONE
         }
-        (pages["Bridge"] as? ScrollView)?.scrollTo(0, 0)
+        devicesScroll.scrollTo(0, 0)
     }
 
-    private fun showInputConnections() {
-        val inputs = listOf(
-            "Casio watch" to ::showCasioSetup,
-            "Gadgetbridge watch" to { deviceConnections.configureGadgetbridge() },
-            "Gamepad or keyboard" to { deviceConnections.connectGamepadOrKeyboard() },
-            "Laptop media (Bluetooth HID)" to {
-                selectPage("Buttons")
-                remoteProfiles.showLaptopControls()
-            },
-            "Sony grip or remote" to ::showSonyPairing,
-            "Use phone buttons" to { selectPage("Buttons") },
-        )
-        MaterialAlertDialogBuilder(this).setTitle("What device do you have?")
-            .setItems(inputs.map { it.first }.toTypedArray()) { _, index -> inputs[index].second() }
+    private fun showAddDevice() {
+        MaterialAlertDialogBuilder(this).setTitle("Add devices")
+            .setItems(arrayOf("Input device", "Output device")) { _, index ->
+                if (index == 0) showInputDevicePicker() else showOutputDevicePicker()
+            }
             .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showInputDevicePicker() {
+        showDeviceDiscovery(DeviceRole.INPUT, listOf(
+            "Pair a Casio watch" to ::showCasioSetup,
+            "Set up a Gadgetbridge watch" to { deviceConnections.configureGadgetbridge() },
+            "Connect a gamepad or keyboard" to { deviceConnections.connectGamepadOrKeyboard() },
+            "Pair a Sony grip or remote" to ::showSonyPairing,
+        ))
+    }
+
+    private fun showOutputDevicePicker() {
+        showDeviceDiscovery(DeviceRole.OUTPUT, OutputSetup.entries.sortedBy { it.label }.map { setup ->
+            setup.label to { openOutputSetup(setup) }
+        })
+    }
+
+    private fun showDeviceDiscovery(role: DeviceRole, guides: List<Pair<String, () -> Unit>>) {
+        showDeviceSection(if (role == DeviceRole.INPUT) DeviceSection.INPUTS else DeviceSection.OUTPUTS)
+        deviceDiscovery.show(
+            role,
+            read = { service?.let { discoverySources.read(it, role) }.orEmpty() },
+            registered = { service?.registeredDevices()?.get(it) != null },
+            select = ::openDiscoveredDevice,
+            guides = guides,
+        )
+    }
+
+    private fun openDiscoveredDevice(candidate: DiscoveredDevice<Setup>) {
+        val current = service ?: return
+        val ref = candidate.ref
+        when (candidate.setup) {
+            Setup.WATCH -> {
+                current.selectCasioWatch(ref.localId)
+                if (current.casioWatchAddress == ref.localId) showCasioSetup()
+                else Toast.makeText(this, "Couldn’t select the watch. Check its connection and try again.", Toast.LENGTH_LONG).show()
+            }
+            Setup.HID -> {
+                val id = current.addHidInput(ref.localId)
+                val saved = current.registeredDevices()[ref]?.takeIf { it.id == id }
+                if (saved != null) showHidControls(saved)
+                else Toast.makeText(this, "Couldn’t add the input. Connect just one matching device and check that Android reports buttons.", Toast.LENGTH_LONG).show()
+            }
+            Setup.GADGETBRIDGE -> deviceConnections.configureGadgetbridge()
+            Setup.COMPUTER -> {
+                current.selectDesktopComputer(ref.localId)
+                openOutputSetup(OutputSetup.COMPUTER)
+            }
+            Setup.DJI -> openOutputSetup(OutputSetup.DJI)
+            Setup.SONY -> openOutputSetup(OutputSetup.SONY)
+            Setup.X4 -> openOutputSetup(OutputSetup.X4)
+            Setup.MICROPHONE -> openOutputSetup(OutputSetup.MICROPHONE)
+        }
+    }
+
+    private fun showHidControls(device: Device) {
+        val current = service ?: return
+        remoteProfiles.showDeviceAssignments(device) {
+            if (!current.forgetHidInput(device.id)) Toast.makeText(this, current.remoteFeedback, Toast.LENGTH_SHORT).show()
+            render()
+        }
     }
 
     private fun openInputTest() {
@@ -712,7 +860,7 @@ class MainActivity : OpenGripActivity() {
         (pages["Activity"] as? ScrollView)?.scrollTo(0, 0)
     }
 
-    private fun startGadgetbridgeTest() {
+    private fun startDeviceInputTest() {
         val current = service ?: return
         openInputTest()
         if (!current.inputIdentificationActive && !current.startInputIdentification()) {
@@ -808,14 +956,12 @@ class MainActivity : OpenGripActivity() {
         } else if (events.isEmpty()) "Waiting to listen" else "Stopped\n$events")
     }
 
-    private fun showOutputSetup() {
-        MaterialAlertDialogBuilder(this).setTitle("Add output")
-            .setItems(OutputSetup.entries.map { it.label }.toTypedArray()) { _, index ->
-                val selected = OutputSetup.entries[index]
-                outputSetup = selected
-                prioritizeOutputSetup(selected)
-                render()
-            }.setNegativeButton("Cancel", null).show()
+    private fun openOutputSetup(selected: OutputSetup) {
+        showDeviceSection(DeviceSection.OUTPUTS)
+        outputSetup = selected
+        prioritizeOutputSetup(selected)
+        render()
+        if (selected == OutputSetup.PHONE_AUDIO) deviceConnections.configurePhoneAudio()
     }
 
     private fun prioritizeOutputSetup(selected: OutputSetup) {
@@ -824,14 +970,15 @@ class MainActivity : OpenGripActivity() {
             OutputSetup.SONY -> sonyWifiOutput
             OutputSetup.X4 -> insta360Output
             OutputSetup.COMPUTER -> deviceConnections.computerSetupView
+            OutputSetup.PHONE_AUDIO -> deviceConnections.phoneAudioSetupView
             OutputSetup.OBS -> deviceConnections.obsSetupView
             OutputSetup.MICROPHONE -> deviceConnections.microphoneSetupView
         }
         val outputs = deviceSections.getValue(DeviceSection.OUTPUTS).second
-        if (outputs.indexOfChild(panel) > 1) {
+        if (outputs.indexOfChild(panel) > 0) {
             val params = panel.layoutParams
             outputs.removeView(panel)
-            outputs.addView(panel, 1, params)
+            outputs.addView(panel, 0, params)
         }
     }
 
@@ -848,36 +995,30 @@ class MainActivity : OpenGripActivity() {
     private fun buildCamera(body: LinearLayout) {
         val camera = ui.card(body,"DJI camera")
         savedName = ui.text("No camera selected",bold=true); ui.add(camera,savedName)
-        djiStatus = ui.statusRow(camera,"Bluetooth link")
-        authorization = ui.statusRow(camera,"Camera access")
+        djiStatus = ui.text("", UiKit.Type.small, secondary = true)
+        ui.add(camera, djiStatus, 4)
         cameraHint = ui.text("Choose a camera once. It is saved after authorization.",UiKit.Type.small,secondary=true)
         ui.add(camera,cameraHint,8)
         reconnect = ui.action("Reconnect camera") { service?.reconnectSavedCamera() }
         chooseCamera = ui.action("Choose camera") { showSavedCameraPicker() }
         ui.row(camera,reconnect,chooseCamera)
-        ui.add(camera, ui.action("Open Cameraderie") { openCameraderie() }, 8)
 
-        autoConnect = ui.toggle("Connect when bridge starts") { enabled -> if(!syncing) service?.dji?.autoConnectSaved = enabled }
-        ui.add(camera,autoConnect,12)
-
-        val hero = ui.card(body,prominent=true)
-
-        heroTitle = ui.text("Start the bridge",UiKit.Type.display,bold=true).apply {
-            isAccessibilityHeading = true; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        djiControls = ui.column().apply { visibility = View.GONE }
+        ui.add(camera, djiControls, 12)
+        cameraState = ui.text("", UiKit.Type.body, bold = true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        ui.add(hero,heroTitle)
-        heroHint = ui.text("Your saved camera reconnects when the bridge starts.",secondary=true)
-        ui.add(hero,heroHint,8)
+        ui.add(djiControls, cameraState)
+        cameraStateHint = ui.text("", UiKit.Type.small, secondary = true)
+        ui.add(djiControls, cameraStateHint, 4)
         cameraFacts = ui.text("",UiKit.Type.small,secondary=true).apply { fontFeatureSettings = "tnum" }
-        ui.add(hero,cameraFacts,12)
+        ui.add(djiControls,cameraFacts,4)
         cameraAction = ui.action("Start recording",primary=true) {
             val s = service ?: return@action
             s.captureInCurrentMode()
         }
         cameraAction.id = R.id.btn_camera_action
-        cameraAction.minimumHeight = ui.dp(80)
-        cameraAction.textSize = 22f
-        ui.add(hero,cameraAction,16)
+        ui.add(djiControls, cameraAction, 8)
         val modes=ui.column().apply { setPadding(ui.dp(24),0,ui.dp(24),ui.dp(16)) }
         cycleMode = ui.action("Cycle camera mode") { service?.nextMode() }
         photoMode = ui.action("Select Photo mode") { cameraModeDialog?.dismiss();service?.selectPhotoMode() }
@@ -893,12 +1034,10 @@ class MainActivity : OpenGripActivity() {
                 } }
             cameraModeDialog?.show()
         }
-        ui.add(hero,cameraMode,12)
+        ui.add(djiControls, cameraMode, 8)
         feedback = ui.text("",UiKit.Type.small,secondary=true).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-        ui.add(hero,feedback,12)
-        val facts = ui.card(body,"Camera details")
-        cameraDetails = ui.text("Wait for fresh camera status",UiKit.Type.small,secondary=true).apply { setTextIsSelectable(true) }
-        ui.add(facts,cameraDetails)
+        ui.add(djiControls, feedback, 8)
+        buildDjiDeviceOptions(camera)
         val extra = ui.card(body, "Second camera")
         secondDjiOutput = extra.parent as View
         secondDjiOutput.visibility = View.GONE
@@ -931,6 +1070,12 @@ class MainActivity : OpenGripActivity() {
             render()
         }
         ui.add(insta, insta360Connect, 8)
+        insta360Forget = ui.action("Remove saved X4") {
+            service?.forgetX4()
+            if (outputSetup == OutputSetup.X4) outputSetup = null
+            render()
+        }
+        ui.add(insta, insta360Forget, 8)
         insta360Actions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val instaModeButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         ShootingMode.entries.forEach { mode ->
@@ -961,6 +1106,67 @@ class MainActivity : OpenGripActivity() {
             }.setNegativeButton("Cancel", null).show()
     }
 
+    private fun expandableDeviceOptions(parent: LinearLayout, label: String): LinearLayout {
+        val options = ui.column().apply { visibility = View.GONE }
+        val toggle = ui.action(label) { }.apply {
+            stateDescription = "Collapsed"
+            setOnClickListener {
+                val expanded = options.visibility != View.VISIBLE
+                options.visibility = if (expanded) View.VISIBLE else View.GONE
+                stateDescription = if (expanded) "Expanded" else "Collapsed"
+            }
+        }
+        ui.add(parent, toggle, 8)
+        ui.add(parent, options, 8)
+        return options
+    }
+
+    private fun buildDjiDeviceOptions(parent: LinearLayout) {
+        val options = expandableDeviceOptions(parent, "Camera settings")
+        freshPairing = ui.toggle("Confirm camera pairing again") { }
+        ui.add(options,freshPairing,12)
+        ui.add(options,ui.text("Use this only when choosing a camera that needs fresh authorization.",UiKit.Type.small,secondary=true),4)
+        autoConnect = ui.toggle("Connect saved DJI camera when bridge starts") { enabled ->
+            if (!syncing) service?.dji?.autoConnectSaved = enabled
+        }
+        ui.add(options, autoConnect, 12)
+        forgetCamera = ui.action("Forget saved camera") { service?.forgetSavedCamera(); render() }
+        ui.add(options,forgetCamera,16)
+        ui.add(options,ui.text("Removes the shortcut. Camera pairing is kept.",UiKit.Type.small,secondary=true),4)
+        val information = ui.card(options,"Camera information")
+        cameraDetails = ui.text("Wait for fresh camera status", UiKit.Type.small, secondary = true).apply {
+            setTextIsSelectable(true)
+        }
+        ui.add(information, cameraDetails)
+        firmwareDetails = ui.text("Read camera versions while the camera is awake",UiKit.Type.small,secondary=true).apply { setTextIsSelectable(true) }
+        ui.add(information,firmwareDetails,12)
+        queryVersions = ui.action("Read camera versions") { service?.queryFirmware() }
+        ui.add(information,queryVersions,12)
+        ui.add(information,ui.text("Bluetooth controls are available for Action 4, Action 5 Pro, Action 6 and Osmo 360. Action 6 has been tested here.",UiKit.Type.small,secondary=true),8)
+        val zoom = ui.card(options,"Experimental camera zoom")
+        ui.add(zoom,ui.text("Action 6 only, in idle Video mode. This phone-only test pauses remote, record, mode and sleep controls, then reconnects them when you close it. Zoom is limited to 1.0–2.0× and requires live camera confirmation. Camera support is unverified.",UiKit.Type.small,secondary=true))
+        zoomTestStatus = ui.text("Experimental zoom has not been tested on this camera",UiKit.Type.small,secondary=true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        ui.add(zoom,zoomTestStatus,8)
+        zoomTestStart = ui.action("Start zoom test") { service?.startZoomTest() }
+        zoomTestClose = ui.action("Close zoom test") { service?.closeZoomTest() }
+        ui.row(zoom,zoomTestStart,zoomTestClose)
+        zoomOut = ui.action("Zoom out 0.1×") { service?.stepZoom(-10) }
+        zoomIn = ui.action("Zoom in 0.1×") { service?.stepZoom(10) }
+        ui.row(zoom,zoomOut,zoomIn)
+        zoomReset = ui.action("Reset zoom to 1.0×") { service?.resetZoom() }
+        ui.add(zoom,zoomReset,8)
+        val experiment = ui.card(options,"Camera power")
+        sleepCamera = ui.action("Put camera to sleep") {
+            MaterialAlertDialogBuilder(this).setTitle("Put camera to sleep?")
+                .setMessage("Camera traffic will pause. Use the camera’s power button to wake it, then select Reconnect camera.")
+                .setPositiveButton("Sleep camera") { _,_ -> service?.sleepCamera() }.setNegativeButton("Cancel",null).show()
+        }
+        ui.add(experiment,sleepCamera)
+        ui.add(experiment,ui.text("Sleep is allowed only while the camera is idle.",UiKit.Type.small,secondary=true),8)
+    }
+
     private fun buildSonyInput(body: LinearLayout) {
         sonyInput = ui.column().apply { visibility = View.GONE }
         ui.add(body, sonyInput)
@@ -968,6 +1174,9 @@ class MainActivity : OpenGripActivity() {
         sonyStatus = ui.statusRow(devices,"Bluetooth link").apply { id = R.id.tv_sony_status; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         pairRemote = ui.action("Pair remote") { showSonyPairing() }.apply { id = R.id.btn_pair_sony }
         ui.add(devices,pairRemote,16)
+        sonyPairingNameButton = ui.action("Grip pairing name") { chooseSonyPairingName() }
+        ui.add(devices, sonyPairingNameButton, 8)
+        ui.add(devices, ui.action("Set up grip and DJI camera", onClick = ::startGripSetup), 8)
         refreshSonyReconnect = ui.action("Refresh grip connection") { service?.refreshSonyReconnect() }
         ui.add(devices,refreshSonyReconnect,8)
         sonyPairingHint = ui.text("",UiKit.Type.small,secondary=true).apply { id = R.id.tv_sony_guidance; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
@@ -980,13 +1189,17 @@ class MainActivity : OpenGripActivity() {
             fontFeatureSettings = "tnum"
         }
         ui.add(devices,sonyPairingCountdown,4)
+        buildSonyDeviceOptions(devices)
     }
 
-    private fun buildButtons(body: LinearLayout) {
-        ui.heading(body,"Your remote","See what each connected input does in this profile.")
-        remoteProfiles = RemoteProfilePanel(this, ui, body, preferences, ::showProfileFiles) { service }
+    private fun buildSonyDeviceOptions(parent: LinearLayout) {
+        val options = expandableDeviceOptions(parent, "Grip settings")
+        sonyBondRecovery = ui.toggle("Try Sony bond recovery") { enabled -> if(!syncing) service?.setSonyBondRecovery(enabled) }
+        sonyBondRecovery.isEnabled = Build.VERSION.SDK_INT >= 33
+        ui.add(options,sonyBondRecovery,16)
+        ui.add(options,ui.text("Experimental recovery for repeated Sony pairing prompts. Only runs after you start pairing. Confirm Android's pairing prompt when shown.",UiKit.Type.small,secondary=true),4)
         cameraProfileControls = ui.column()
-        ui.add(body,cameraProfileControls)
+        ui.add(options,cameraProfileControls)
         cameraProfileControls.visibility = View.GONE
         val cameraOptions = ui.card(cameraProfileControls,"Sony grip camera controls")
         extended = ui.toggle("Use C1 and shutter controls") { enabled -> if(!syncing) service?.enableExtendedControls(enabled) }
@@ -994,7 +1207,7 @@ class MainActivity : OpenGripActivity() {
         shutterVideo = ui.toggle("Full shutter follows camera mode") { enabled -> if(!syncing) service?.enableModeAwareShutter(enabled) }
         ui.add(cameraOptions,shutterVideo,8)
         ui.add(cameraOptions,ui.text("Mode-aware capture applies when Full shutter is assigned to Take photo. An assigned half-shutter action runs on release. A full press skips the half-shutter action.",UiKit.Type.small,secondary=true),8)
-        val rocker = ui.card(body,"Sony grip rocker")
+        val rocker = ui.card(options,"Sony grip rocker")
         sonyRockerControls = rocker
         rocker.visibility = View.GONE
         firm = ui.toggle("Require a firm rocker press") { enabled -> if(!syncing) service?.requireFirmZoomPress(enabled) }
@@ -1002,9 +1215,17 @@ class MainActivity : OpenGripActivity() {
         ui.add(rocker,ui.text("Press the upper end (T) or lower end (W) to run its assigned action.",UiKit.Type.small,secondary=true),4)
     }
 
+    private fun buildButtons(body: LinearLayout) {
+        ui.heading(body,"Assignments","Choose what each input does in this profile.")
+        remoteProfiles = RemoteProfilePanel(this, ui, body, preferences, ::showProfileFiles, ::startDeviceInputTest) { service }
+        remoteProfiles.buildPhoneOutputs(deviceSections.getValue(DeviceSection.OUTPUTS).second)
+    }
+
     private fun buildActivity(body: LinearLayout) {
-        ui.heading(body,"Settings & activity","Connection options, camera information and local diagnostics.")
+        ui.heading(body,"Settings","Connection options and local diagnostics.")
         buildInputIdentification(body)
+        ui.add(body, ui.action("Ride sessions") { selectPage("Sessions") }.apply { id = R.id.open_ride_sessions }, 8)
+        ui.add(body, ui.action("Inspect nearby Bluetooth devices", onClick = ::openBleInspector), 8)
         val appearanceAndTour = ui.card(body)
         appearanceButton = ui.action("Appearance · ${Appearance.current(this).label}") {
             Appearance.choose(this) { selected -> appearanceButton.text = "Appearance · ${selected.label}" }
@@ -1042,54 +1263,13 @@ class MainActivity : OpenGripActivity() {
         setupBody = ui.column(); ui.add(settings,setupBody,12)
         ui.row(setupBody,ui.action("Allow Bluetooth access") { requestBluetoothPermissions() },
             ui.action("Enable Bluetooth") { enableBluetooth() })
-        nameConsent = ui.toggle("Use Sony-compatible name") { checked -> if(!syncing) preferences.edit().putBoolean("sony_name",checked).apply() }
-        ui.add(setupBody,nameConsent,16)
-        ui.add(setupBody,ui.text("Uses ILCE-6400 while the bridge runs. If the previous name is not restored after stopping, allow Bluetooth access, enable Bluetooth, then select Restore phone Bluetooth name.",UiKit.Type.small,secondary=true),4)
         restoreName = ui.action("Restore phone Bluetooth name") { service?.restoreName() }
         ui.add(setupBody,restoreName,12)
-        sonyBondRecovery = ui.toggle("Try Sony bond recovery") { enabled -> if(!syncing) service?.setSonyBondRecovery(enabled) }
-        sonyBondRecovery.isEnabled = Build.VERSION.SDK_INT >= 33
-        ui.add(setupBody,sonyBondRecovery,16)
-        ui.add(setupBody,ui.text("Experimental recovery for repeated Sony pairing prompts. Only runs after you start pairing. Confirm Android's pairing prompt when shown.",UiKit.Type.small,secondary=true),4)
-        freshPairing = ui.toggle("Confirm camera pairing again") { }
-        ui.add(setupBody,freshPairing,12)
-        ui.add(setupBody,ui.text("Use this only when choosing a camera that needs fresh authorization.",UiKit.Type.small,secondary=true),4)
-        forgetCamera = ui.action("Forget saved camera") { service?.forgetSavedCamera(); render() }
-        ui.add(setupBody,forgetCamera,16)
-        ui.add(setupBody,ui.text("Removes the shortcut. Camera pairing is kept.",UiKit.Type.small,secondary=true),4)
         val recent = ui.card(body,"Latest activity")
         ui.add(recent,ui.text("Remote input",UiKit.Type.small,secondary=true))
         lastButton = ui.text("No incoming button"); ui.add(recent,lastButton,8)
         ui.add(recent,ui.text("Camera response",UiKit.Type.small,secondary=true),20)
         lastCommand = ui.text("No command"); ui.add(recent,lastCommand,8)
-        val information = ui.card(body,"Camera information")
-        firmwareDetails = ui.text("Read camera versions while the camera is awake",UiKit.Type.small,secondary=true).apply { setTextIsSelectable(true) }
-        ui.add(information,firmwareDetails)
-        queryVersions = ui.action("Read camera versions") { service?.queryFirmware() }
-        ui.add(information,queryVersions,12)
-        ui.add(information,ui.text("Bluetooth controls are available for Action 4, Action 5 Pro, Action 6 and Osmo 360. Action 6 has been tested here.",UiKit.Type.small,secondary=true),8)
-        val zoom = ui.card(body,"Experimental camera zoom")
-        ui.add(zoom,ui.text("Action 6 only, in idle Video mode. This phone-only test pauses remote, record, mode and sleep controls, then reconnects them when you close it. Zoom is limited to 1.0–2.0× and requires live camera confirmation. Camera support is unverified.",UiKit.Type.small,secondary=true))
-        zoomTestStatus = ui.text("Experimental zoom has not been tested on this camera",UiKit.Type.small,secondary=true).apply {
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        ui.add(zoom,zoomTestStatus,8)
-        zoomTestStart = ui.action("Start zoom test") { service?.startZoomTest() }
-        zoomTestClose = ui.action("Close zoom test") { service?.closeZoomTest() }
-        ui.row(zoom,zoomTestStart,zoomTestClose)
-        zoomOut = ui.action("Zoom out 0.1×") { service?.stepZoom(-10) }
-        zoomIn = ui.action("Zoom in 0.1×") { service?.stepZoom(10) }
-        ui.row(zoom,zoomOut,zoomIn)
-        zoomReset = ui.action("Reset zoom to 1.0×") { service?.resetZoom() }
-        ui.add(zoom,zoomReset,8)
-        val experiment = ui.card(body,"Camera power")
-        sleepCamera = ui.action("Put camera to sleep") {
-            MaterialAlertDialogBuilder(this).setTitle("Put camera to sleep?")
-                .setMessage("Camera traffic will pause. Use the camera’s power button to wake it, then select Reconnect camera.")
-                .setPositiveButton("Sleep camera") { _,_ -> service?.sleepCamera() }.setNegativeButton("Cancel",null).show()
-        }
-        ui.add(experiment,sleepCamera)
-        ui.add(experiment,ui.text("Sleep is allowed only while the camera is idle.",UiKit.Type.small,secondary=true),8)
         val diagnostic = ui.card(body,"Diagnostics")
         details = ui.text("",UiKit.Type.small,secondary=true).apply { setTextIsSelectable(true) }
         ui.add(diagnostic,details)
@@ -1129,6 +1309,7 @@ class MainActivity : OpenGripActivity() {
     }
     private fun selectPage(name: String, updateNavigation: Boolean = true) {
         if (selectedPage == "Bridge" && name in pages && name != "Bridge") {
+            stopGripSetupListening()
             sonyInputRequested = false
             outputSetup = null
         }
@@ -1143,14 +1324,21 @@ class MainActivity : OpenGripActivity() {
                 body.addView(controls,0,LinearLayout.LayoutParams(-1,-2))
             }
         }
-        destinations[selectedPage]?.let { destination ->
+        rideBack.isEnabled = selectedPage == "Sessions"
+        destinations[navigationPage()]?.let { destination ->
             pageSelector?.text = getString(R.string.main_page_selector, destination.label)
             navigation?.let { bar ->
-                if (updateNavigation && bar.selectedItemId != destination.id) bar.selectedItemId = destination.id
+                if (updateNavigation && bar.selectedItemId != destination.id) {
+                    syncingNavigation = true
+                    try { bar.selectedItemId = destination.id } finally { syncingNavigation = false }
+                }
             }
         }
-        pages[selectedPage]?.accessibilityPaneTitle = when(selectedPage) { "Bridge" -> "Devices"; "Buttons" -> "Your remote"; "Sessions" -> "Sessions"; else -> "Settings and activity" }
+        pages[selectedPage]?.accessibilityPaneTitle = if (selectedPage == "Sessions") "Ride sessions" else destinations[selectedPage]?.label
     }
+
+    private fun navigationPage() = if (selectedPage == "Sessions") "Activity" else selectedPage
+
     private fun updateBridgeHeader() {
         val current=service
         val active=current?.active==true
@@ -1210,7 +1398,7 @@ class MainActivity : OpenGripActivity() {
             // bound-service start must not leave a startForegroundService deadline.
             startService = {
                 startupLog("Bridge UI dispatch action=START claimed_origin=UI_USER_ACTIVATION input_method=unverified")
-                startService(Intent(this,BridgeService::class.java).setAction("START").putExtra("sonyName",nameConsent.isChecked)
+                startService(Intent(this,BridgeService::class.java).setAction("START")
                     .putExtra(BridgeStartup.EXTRA_ACTIVATION_ORIGIN,"UI_USER_ACTIVATION"))
             },
             failed = { error ->
@@ -1219,34 +1407,175 @@ class MainActivity : OpenGripActivity() {
             },
         )
     }
+    private fun startGripSetup() {
+        stopGripSetupListening()
+        gripSetupActive = true
+        gripSetupVerified = false
+        selectPage("Bridge")
+        showDeviceSection(DeviceSection.INPUTS)
+        sonyInputRequested = true
+        render()
+    }
+
+    private fun stopGripSetupListening() {
+        if (!gripSetupListening) return
+        gripSetupListening = false
+        service?.stopInputIdentification()
+    }
+
+    private fun finishGripSetup() {
+        stopGripSetupListening()
+        gripSetupActive = false
+        gripSetupAction = null
+        gripSetupCard.visibility = View.GONE
+    }
+
+    private fun renderGripSetup(current: BridgeService, cameraReady: Boolean) {
+        gripSetupCard.visibility = if (gripSetupActive) View.VISIBLE else View.GONE
+        if (!gripSetupActive || selectedPage != "Bridge") return
+
+        if (gripSetupListening) {
+            if (!current.inputIdentificationActive) {
+                gripSetupListening = false
+            } else if (current.identifiedControl == BridgeService.IdentifiedControl.Grip(SonyKey.MOVIE)) {
+                gripSetupVerified = true
+                stopGripSetupListening()
+            }
+        }
+        val paired = current.pairedSonyGrip || current.sonyBonded
+        if (!paired) gripSetupVerified = false
+        val camera = current.dji.session
+        fun step(detail: String, action: String? = null, run: (() -> Unit)? = null) {
+            gripSetupStatus.update(detail)
+            gripSetupNext.visibility = if (action == null) View.GONE else View.VISIBLE
+            if (action != null) gripSetupNext.update(action)
+            gripSetupAction = run
+        }
+        when {
+            !current.hasPermissions() -> step(
+                "Allow Nearby devices access so OpenBridge can pair the grip and find the camera.",
+                "Allow Nearby devices", ::requestBluetoothPermissions,
+            )
+            !current.bluetoothEnabled -> step(
+                "Turn on Bluetooth to connect the grip and camera.", "Enable Bluetooth", ::enableBluetooth,
+            )
+            !current.active -> step(
+                "Start the bridge to pair your GP-VPT3.", "Start bridge for setup", ::beginBridge,
+            )
+            current.sonyPairingNameChanging -> step("Applying the grip’s Bluetooth name before pairing.")
+            current.sonyPairingWindowState == SonyPairingGate.WindowState.OPEN -> step(
+                "Set the GP-VPT3 to ZOOM, hold MOVIE + C1 for 3 seconds, then release. Accept Android’s Pair prompt if shown.",
+            )
+            !paired -> step("Pair your Sony GP-VPT3 with this phone.", "Pair GP-VPT3") {
+                showGripPairingInstructions(0)
+            }
+            !current.remoteActionsArmed -> step("Release the pairing buttons and wait for the grip to finish connecting.")
+            gripSetupListening -> step(
+                "Press and release MOVIE once. Assignments stay paused during this check.",
+                "Stop button test", ::stopGripSetupListening,
+            )
+            !gripSetupVerified -> step(
+                "The grip is paired. Check that OpenBridge receives its record button.",
+                "Test MOVIE button",
+            ) {
+                if (current.inputIdentificationActive) {
+                    openInputTest()
+                } else if (current.startInputIdentification()) {
+                    gripSetupListening = true
+                } else {
+                    profileFileMessage(current.remoteFeedback.ifBlank { "Couldn’t start the button test. Try again." })
+                }
+                render()
+            }
+            camera.auth in setOf(DjiSession.Auth.WAITING_CAMERA, DjiSession.Auth.REPLYING) -> step(
+                "Grip button received. Confirm the connection code on your DJI camera.",
+            )
+            !cameraReady && current.dji.hasOpenGatt -> step(
+                "Grip button received. Waiting for the camera’s shooting status.",
+                "Choose camera",
+            ) { showSavedCameraPicker() }
+            !cameraReady -> step("Grip button received. Turn on your Action 6 and select it.", "Add camera") {
+                openOutputSetup(OutputSetup.DJI)
+                showSavedCameraPicker()
+            }
+            !camera.inVideoMode -> step(
+                "Camera ready. Select Video mode to test recording.", "Select Video mode",
+            ) { current.selectVideoMode() }
+            current.remoteProfile != RemoteProfile.CAMERA ||
+                current.mapping(SonyKey.MOVIE) != MappingAction.TOGGLE_RECORDING ||
+                current.sonyTakeMacro(SonyKey.MOVIE) != null ||
+                current.sonyRideMarkerKey == SonyKey.MOVIE ||
+                current.gripCameraTarget(SonyKey.MOVIE)?.let { it != current.dji.controlCamera?.address } == true ->
+                step("Camera ready. Your active profile uses a different MOVIE assignment.", "Review MOVIE in Remote") {
+                    selectPage("Buttons")
+                }
+            camera.recording == Recording.RECORDING -> step("Recording. Press MOVIE again to stop.")
+            camera.recording != Recording.IDLE || camera.busy || camera.firmwareBusy ->
+                step("Wait for the camera to finish and report that it’s idle.")
+            else -> step(
+                "Ready to record. Press MOVIE once to start and again to stop.",
+                "Finish setup", ::finishGripSetup,
+            )
+        }
+    }
+
+    private fun chooseSonyPairingName(onSelected: () -> Unit = {}) {
+        val selected = if (preferences.getBoolean("sony_name", false)) 1 else 0
+        val choices = arrayOf("Phone name", "Sony camera name (ILCE-6400)")
+        MaterialAlertDialogBuilder(this).setTitle("Grip pairing name")
+            .setSingleChoiceItems(choices, selected) { dialog, index ->
+                preferences.edit().putBoolean("sony_name", index == 1).apply()
+                dialog.dismiss()
+                render()
+                onSelected()
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
     private fun showSonyPairing() {
         sonyInputRequested = true
         sonyInput.visibility = View.VISIBLE
         if (service?.active != true) {
             MaterialAlertDialogBuilder(this).setTitle("Start the bridge to pair")
-                .setMessage("After the bridge starts, choose Sony grip or remote again.")
+                .setMessage("After the bridge starts, tap Pair remote on the Sony grip card.")
                 .setPositiveButton("Start bridge") { _, _ -> beginBridge() }
+                .setNeutralButton("Guided setup") { _, _ -> startGripSetup() }
                 .setNegativeButton("Cancel", null).show()
             return
         }
+        MaterialAlertDialogBuilder(this).setTitle("Choose your Sony remote")
+            .setItems(arrayOf("GP-VPT3 / RMT-VP2", "GP-VPT2BT", "RMT-P1BT")) { _, index ->
+                showGripPairingInstructions(index)
+            }
+            .setNeutralButton("Guided setup") { _, _ -> startGripSetup() }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showGripPairingInstructions(index: Int) {
         val models = arrayOf("GP-VPT3 / RMT-VP2", "GP-VPT2BT", "RMT-P1BT")
         val instructions = arrayOf(
             "Set the switch to ZOOM. Hold MOVIE + C1 for 3 seconds.",
             "Unlock the grip. Hold PHOTO + zoom T for 7 seconds.",
             "Unlock the remote. Hold Shutter/REC + focus/zoom (+ or −) for 7 seconds.",
         )
-        MaterialAlertDialogBuilder(this).setTitle("Choose your Sony remote")
-            .setItems(models) { _, index ->
-                MaterialAlertDialogBuilder(this).setTitle("Pair ${models[index]}")
-                    .setMessage("Turn off the Sony camera. Tap Start pairing, then follow these steps within 60 seconds.\n\n" +
-                        instructions[index] + "\n\nRelease when the indicator flashes. Confirm Android’s pairing prompt if shown.")
-                    .setPositiveButton("Start pairing") { _, _ -> service?.pairSony(); render() }
-                    .setNegativeButton("Cancel", null).show().apply {
-                        getButton(AlertDialog.BUTTON_POSITIVE).apply { id = R.id.btn_start_pairing; isAllCaps = false }
-                        getButton(AlertDialog.BUTTON_NEGATIVE).isAllCaps = false
+        MaterialAlertDialogBuilder(this).setTitle("Pair ${models[index]}")
+                .setMessage("Turn off the Sony camera. Tap Start pairing, then follow these steps within 60 seconds.\n\n" +
+                    instructions[index] + "\n\nRelease when the indicator flashes. Confirm Android’s pairing prompt if shown.")
+                .setPositiveButton("Start pairing") { _, _ ->
+                    service?.pairSony { message ->
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                        }
                     }
-            }.setNegativeButton("Cancel", null).show()
+                    render()
+                }
+                .setNeutralButton("Bluetooth name") { _, _ -> chooseSonyPairingName { showGripPairingInstructions(index) } }
+                .setNegativeButton("Cancel", null).show().apply {
+                    getButton(AlertDialog.BUTTON_POSITIVE).apply { id = R.id.btn_start_pairing; isAllCaps = false }
+                    getButton(AlertDialog.BUTTON_NEGATIVE).isAllCaps = false
+                }
     }
+
     private fun showSavedCameraPicker() {
         val s = service ?: return
         val saved = s.dji.savedCameras
@@ -1294,6 +1623,7 @@ class MainActivity : OpenGripActivity() {
     private fun TextView.update(value: String) { if(text.toString() != value) text = value }
     private fun render() {
         val s = service ?: return
+        val devices = s.registeredDevices()
         val camera = s.dji.session
         val controlCameraName = s.dji.controlCameraName
         val status = camera.camera
@@ -1304,12 +1634,13 @@ class MainActivity : OpenGripActivity() {
         val bridgeOwnsCamera = s.cameraOwnership.bridgeActionsAllowed
         val ready = bridgeOwnsCamera && s.active && camera.auth == DjiSession.Auth.AUTHORIZED && fresh && status?.power == 0 && !camera.trafficSuspended
         val idle = status?.state in setOf(0,1)
+        renderGripSetup(s, ready)
         val movieTogglesCamera = s.sonyGripReady && s.remoteProfile == RemoteProfile.CAMERA &&
             s.mapping(SonyKey.MOVIE) == MappingAction.TOGGLE_RECORDING
+        val showDjiControls = s.active && bridgeOwnsCamera &&
+            (s.dji.connected || controlCameraName != null || s.dji.waking)
+        djiControls.visibility = if (showDjiControls) View.VISIBLE else View.GONE
         val title = when {
-            !bridgeOwnsCamera -> "Remote actions paused"
-            !s.active -> "Start the bridge"
-            !s.hasPermissions() -> "Allow Bluetooth access"
             s.dji.waking -> "Testing camera wake"
             camera.sleepPending -> "Putting camera to sleep"
             camera.auth in setOf(DjiSession.Auth.WAITING_CAMERA,DjiSession.Auth.REPLYING) -> "Confirm on camera"
@@ -1322,7 +1653,7 @@ class MainActivity : OpenGripActivity() {
             camera.recording == Recording.IDLE -> "Ready to record"
             else -> "${modeLabel(status?.mode)} mode"
         }
-        heroTitle.update(title)
+        cameraState.update(title)
         val owner = s.cameraOwnership.owner
         ownershipHint.update(when(owner) {
             CameraSessionOwnership.Owner.BRIDGE -> ""
@@ -1333,11 +1664,7 @@ class MainActivity : OpenGripActivity() {
             CameraSessionOwnership.Owner.RESTORING_BRIDGE -> s.cameraOwnership.failure ?: "Reconnecting camera · remote actions paused"
         })
         ownershipHint.visibility = if(owner == CameraSessionOwnership.Owner.BRIDGE) View.GONE else View.VISIBLE
-        heroHint.update(when {
-            !bridgeOwnsCamera -> s.cameraOwnership.failure ?: "Camera controls are paused. Close the test or gallery to reconnect."
-            !s.active && s.dji.savedCamera != null && s.remoteProfile != RemoteProfile.CAMERA -> "Tap Start bridge in the header, then use Reconnect camera here."
-            !s.active && s.dji.savedCamera != null -> "Tap Start bridge in the header to reconnect your saved camera."
-            !s.active -> "Tap Start bridge in the header, then choose your camera."
+        cameraStateHint.update(when {
             s.dji.waking -> "Sending a short wake signal. Wait for fresh camera status before recording."
             camera.sleepPending -> "Waiting for the sleep response and camera power status."
             camera.auth in setOf(DjiSession.Auth.WAITING_CAMERA,DjiSession.Auth.REPLYING) ->
@@ -1355,6 +1682,7 @@ class MainActivity : OpenGripActivity() {
             else -> "Full shutter follows the active shooting mode. Configure the cycle in the camera’s Quick Switch settings."
         })
         val mode = modeLabel(status?.mode)
+        cameraFacts.visibility = if (fresh) View.VISIBLE else View.GONE
         cameraFacts.update(if(fresh && status != null) "%s  ·  %02d:%02d  ·  Battery %s".format(mode,status.seconds/60,status.seconds%60,if(status.battery in 0..100) "${status.battery}%" else "unknown") + (if(preview != null) "\nPreview: ${modeLabel(preview)}" else "") else "Recording state is unknown until fresh camera status arrives.")
         cameraAction.update(when {
             !ready -> "Camera not ready"
@@ -1364,6 +1692,8 @@ class MainActivity : OpenGripActivity() {
             camera.inVideoMode -> "Start recording"
             else -> "Capture in current mode"
         })
+        cameraAction.visibility = if (ready) View.VISIBLE else View.GONE
+        cameraMode.visibility = if (ready) View.VISIBLE else View.GONE
         cameraAction.isEnabled = ready && !s.dji.waking && !camera.busy && !camera.firmwareBusy &&
             status?.mode !in setOf(0x1A,0x23) && (idle || (!photo && status?.state == 3))
         shutterVideo.isEnabled = s.extendedControls
@@ -1371,15 +1701,20 @@ class MainActivity : OpenGripActivity() {
         cameraProfileControls.visibility = if (s.pairedSonyGrip && s.remoteProfile == RemoteProfile.CAMERA) View.VISIBLE else View.GONE
         if(selectedPage == "Buttons") remoteProfiles.render(s)
         if(selectedPage == "Bridge") {
+            if (deviceSection == DeviceSection.OUTPUTS) remoteProfiles.renderPhoneOutputs(s, devices)
             deviceConnections.render(s, refreshInputs = deviceSection == DeviceSection.INPUTS,
                 showComputer = outputSetup == OutputSetup.COMPUTER,
                 showObs = outputSetup == OutputSetup.OBS,
-                showMic = outputSetup == OutputSetup.MICROPHONE)
+                showMic = outputSetup == OutputSetup.MICROPHONE,
+                showWatch = devices.hasAdapter(LegacyDeviceRegistrations.watchAdapter),
+                savedHid = devices.devices.filter { it.adapter == AndroidHidRegistrations.adapter })
             remoteProfiles.refreshPairedControls()
         }
         casioSetup.render()
+        deviceDiscovery.refresh()
         if(selectedPage == "Activity") renderInputIdentification(s)
         if(selectedPage == "Sessions") rideSessions.renderRoutine(s)
+        if(selectedPage == "Routines") remoteProfiles.renderRoutines(s)
         cameraDetails.update(CameraDetails.text(status,fresh))
         val versions = camera.firmwareInfo
         firmwareDetails.update("Model: ${if(camera.modelId != null) "${camera.profile?.name ?: "Unknown camera"} (0x%04X)".format(camera.modelId!!.toInt() and 65535) else "Not authorized"}\nProduct: ${versions?.product ?: "Unknown"}\nSDK: ${versions?.sdk ?: "Unknown"}\nFirmware (reported): ${versions?.firmware ?: "Unknown"}\n${camera.firmwareResult}" + (if(versions != null && (versions.sdk == null || versions.firmware == null)) "\nReported version data: ${versions.versionText.ifEmpty { "Unknown format" }}" else ""))
@@ -1395,7 +1730,7 @@ class MainActivity : OpenGripActivity() {
         cameraMode.stateDescription = if(ready)modeLabel(status?.mode) else null
         feedback.update(if(camera.lastCommand == "No command") "" else camera.lastCommand)
         feedback.visibility = if(camera.lastCommand == "No command") View.GONE else View.VISIBLE
-        sonyInput.visibility = if (sonyInputRequested || s.sonyConnected || s.savedSonyGrip) View.VISIBLE else View.GONE
+        sonyInput.visibility = if (sonyInputRequested || s.sonyConnected || devices.hasAdapter(LegacyDeviceRegistrations.gripAdapter)) View.VISIBLE else View.GONE
         val savedSonyBond = if (s.active && !s.sonyConnected) s.sonySavedBondState else null
         val sonyBonded = if (s.sonyConnected) s.sonyBonded else savedSonyBond == BluetoothDevice.BOND_BONDED
         val sonyUi = SonyPairingUi.render(s.active,s.sonyConnected,
@@ -1409,9 +1744,16 @@ class MainActivity : OpenGripActivity() {
             controlCameraName != null -> "Connecting"
             else -> "Not connected"
         }
-        djiStatus.update(controlCameraName?.let { "$bluetoothStatus · $it" } ?: bluetoothStatus)
-        authorization.update(when(camera.auth) { DjiSession.Auth.AUTHORIZED -> "Authorized"; DjiSession.Auth.WAITING_CAMERA,DjiSession.Auth.REPLYING -> "Confirm on camera"; DjiSession.Auth.FAILED -> "Not authorized · reconnect to try again"; else -> "Not authorized" })
-        pairRemote.isEnabled = s.active
+        djiStatus.update(controlCameraName?.takeIf { it != s.dji.savedCamera?.name }
+            ?.let { "$bluetoothStatus · $it" } ?: bluetoothStatus)
+        djiStatus.visibility = if (s.active && !showDjiControls) View.VISIBLE else View.GONE
+        pairRemote.isEnabled = s.active && !s.sonyPairingNameChanging
+        sonyPairingNameButton.update(when {
+            s.sonyPairingNameChanging -> "Changing Bluetooth name…"
+            preferences.getBoolean("sony_name", false) -> "Grip pairing name · ILCE-6400"
+            else -> "Grip pairing name · Phone name"
+        })
+        sonyPairingNameButton.isEnabled = !s.sonyPairingNameChanging
         refreshSonyReconnect.visibility = if (s.active && sonyBonded && !s.sonyConnected && s.remoteActionsArmed) {
             View.VISIBLE
         } else View.GONE
@@ -1420,7 +1762,8 @@ class MainActivity : OpenGripActivity() {
         sonyPairingCountdown.visibility = if(sonyUi.countdown.isNotEmpty()) View.VISIBLE else View.GONE
         sonyPairingHint.update(sonyUi.guidance)
         val saved = s.dji.savedCamera
-        savedName.update(saved?.name ?: "No camera selected")
+        savedName.update(saved?.name ?: controlCameraName.orEmpty())
+        savedName.visibility = if (savedName.text.isEmpty()) View.GONE else View.VISIBLE
         val zoom = s.zoomState
         zoomTestStatus.update(zoom.message + (zoom.zoomHundredths?.let { "\nCamera reports %.2f×".format(it/100.0) } ?: ""))
         zoomTestStart.isEnabled = ready && idle && status?.mode==1 && camera.profile?.id==0xFF55 &&
@@ -1429,15 +1772,28 @@ class MainActivity : OpenGripActivity() {
         zoomIn.isEnabled = zoom.ready && (zoom.zoomHundredths ?: 200)<200
         zoomOut.isEnabled = zoom.ready && (zoom.zoomHundredths ?: 100)>100
         zoomReset.isEnabled = zoom.ready && zoom.zoomHundredths!=100
-        cameraHint.update(if(saved == null) "Choose a camera once. It is saved after authorization." else if(s.dji.autoConnectSaved) "Reconnects automatically when the bridge starts." else "Select Reconnect camera when you need it.")
+        cameraHint.update(when {
+            !s.active -> "Start bridge in the header to connect a DJI camera."
+            !bridgeOwnsCamera -> "Camera controls are paused."
+            !showDjiControls && s.dji.link.startsWith("Error:") -> s.dji.link
+            !showDjiControls && saved == null -> "Choose a camera to pair and save it."
+            !showDjiControls -> "Reconnect the saved camera when you’re ready."
+            else -> ""
+        })
+        cameraHint.visibility = if (cameraHint.text.isEmpty()) View.GONE else View.VISIBLE
         sleepCamera.isEnabled = ready && idle && !camera.busy && !camera.firmwareBusy && !s.dji.waking
         reconnect.isEnabled = s.active && saved != null && owner in setOf(CameraSessionOwnership.Owner.BRIDGE,CameraSessionOwnership.Owner.RESTORING_BRIDGE)
         chooseCamera.isEnabled = bridgeOwnsCamera && s.active
-        sonyWifiPanel.render(s.sonyWifi)
+        chooseCamera.visibility = if (s.active) View.VISIBLE else View.GONE
+        reconnect.visibility = if (s.active && saved != null && !ready) View.VISIBLE else View.GONE
+        val savedSonyWifi = devices.hasAdapter(WifiCameraKind.SONY.adapter)
+        sonyWifiPanel.render(s.sonyWifi, savedSonyWifi)
         val instaConnected = s.insta360.key != null
         insta360Status.update(s.insta360.status)
         insta360Connect.update(if (instaConnected) "Disconnect X4" else "Check X4 connection")
         insta360Connect.isEnabled = !s.insta360.busy
+        insta360Forget.visibility = if (s.hasSavedX4 && !instaConnected && !s.insta360.busy)
+            View.VISIBLE else View.GONE
         insta360Actions.visibility = if (instaConnected) View.VISIBLE else View.GONE
         for (i in 0 until insta360Actions.childCount) {
             val view = insta360Actions.getChildAt(i)
@@ -1450,12 +1806,13 @@ class MainActivity : OpenGripActivity() {
         val secondAvailable = s.availableSecondaryCameras.isNotEmpty()
         val secondName = second?.controlCameraName
         val secondConnected = second?.connected == true
-        djiOutput.visibility = if (outputSetup == OutputSetup.DJI || saved != null || s.dji.connected || secondConnected)
+        djiOutput.visibility = if (outputSetup == OutputSetup.DJI || saved != null ||
+            devices.hasAdapter(LegacyDeviceRegistrations.djiAdapter) || s.dji.connected || secondConnected)
             View.VISIBLE else View.GONE
         secondDjiOutput.visibility = if (secondConnected || secondAvailable || outputSetup == OutputSetup.DJI && secondOpen)
             View.VISIBLE else View.GONE
-        sonyWifiOutput.visibility = if (outputSetup == OutputSetup.SONY || s.sonyWifi.active) View.VISIBLE else View.GONE
-        insta360Output.visibility = if (outputSetup == OutputSetup.X4 || instaConnected || s.insta360.busy)
+        sonyWifiOutput.visibility = if (outputSetup == OutputSetup.SONY || s.sonyWifi.active || savedSonyWifi) View.VISIBLE else View.GONE
+        insta360Output.visibility = if (outputSetup == OutputSetup.X4 || s.hasSavedX4 || instaConnected || s.insta360.busy)
             View.VISIBLE else View.GONE
         secondaryCameraStatus.update(when {
             secondName != null && second?.session?.auth == DjiSession.Auth.AUTHORIZED -> "$secondName · Connected"
@@ -1496,6 +1853,8 @@ class MainActivity : OpenGripActivity() {
     }
 
     override fun onPause() {
+        bleInspector.close()
+        stopGripSetupListening()
         cameraderieLaunchRequest = null
         activityResumed = false
         gamepadInput?.focus(false)
@@ -1530,13 +1889,17 @@ class MainActivity : OpenGripActivity() {
     @Deprecated("Platform Activity permission compatibility")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode,permissions,grantResults)
-        if (requestCode == 10) BridgeControls.invalidateIdleNotification(this)
+        if (requestCode == 10) {
+            BridgeControls.invalidateIdleNotification(this)
+        }
         startupLog("Bridge Activity event=PERMISSION_RESULT request_code=$requestCode startup_requested=false")
     }
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("page", selectedPage)
         outState.putString("devices_section", deviceSection.name)
         outState.putString("output_setup", outputSetup?.name)
+        outState.putBoolean("grip_setup_active", gripSetupActive)
+        outState.putBoolean("grip_setup_verified", gripSetupVerified)
         rideSessions.save(outState)
         outState.putBoolean("setup", setupExpanded)
         outState.putBoolean("sony_input_requested", sonyInputRequested)
@@ -1566,5 +1929,5 @@ class MainActivity : OpenGripActivity() {
             } finally { logExport.discard(exportToken);exportToken=null }
         }
     }
-    override fun onDestroy() { if (::casioSetup.isInitialized) casioSetup.close(); sonyWifiPanel.close(); if (::remoteProfiles.isInitialized) remoteProfiles.stopLearning(); activityResumed = false; gamepadInput?.close(); startupLog("Bridge Activity event=DESTROY changing_configuration=$isChangingConfigurations startup_requested=false"); handler.removeCallbacksAndMessages(null); chooser?.dismiss(); cameraModeDialog?.dismiss(); if(bound) unbindService(connection); super.onDestroy() }
+    override fun onDestroy() { deviceDiscovery.close(); stopGripSetupListening(); if (::casioSetup.isInitialized) casioSetup.close(); sonyWifiPanel.close(); if (::remoteProfiles.isInitialized) remoteProfiles.stopLearning(); activityResumed = false; gamepadInput?.close(); startupLog("Bridge Activity event=DESTROY changing_configuration=$isChangingConfigurations startup_requested=false"); handler.removeCallbacksAndMessages(null); chooser?.dismiss(); cameraModeDialog?.dismiss(); if(bound) unbindService(connection); super.onDestroy() }
 }

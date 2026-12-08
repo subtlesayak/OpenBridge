@@ -55,8 +55,8 @@ class AllModeCaptureTest {
                 rig.status(mode)
                 val coordinator = BridgeCoordinator(rig.session, {})
                 coordinator.selectProfile(profile)
-                coordinator.mediaOutput = { error("Casio capture reached Android media") }
-                coordinator.desktopOutput = { error("Casio capture reached desktop media") }
+                coordinator.mediaOutput = { _, _ -> error("Casio capture reached Android media") }
+                coordinator.desktopOutput = { _, _ -> error("Casio capture reached desktop media") }
                 coordinator.combinedOutput = { error("Casio capture reached Combined actions") }
                 val before = rig.frames.size
                 coordinator.acceptCasioCapture()

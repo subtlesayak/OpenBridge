@@ -15,8 +15,8 @@ import kotlin.math.roundToInt
 
 internal class AndroidGamepadInput(
     private val manager: InputManager,
-    private val button: (String, PadButton, Long) -> Unit,
-    private val intercept: (PadButton) -> Boolean,
+    private val button: (String, String, PadButton, Long) -> Unit,
+    private val intercept: (String, PadButton) -> Boolean,
     private val observe: (String) -> Unit,
     private val disconnected: () -> Unit,
 ) : InputManager.InputDeviceListener {
@@ -83,9 +83,9 @@ internal class AndroidGamepadInput(
         devices[event.deviceId] = device.descriptor
         val down = event.action == KeyEvent.ACTION_DOWN
         val fresh = focused && event.repeatCount == 0 && event.downTime >= cutoverAt
-        val consumed = focused && gate.interceptKey(device.descriptor, key, down, fresh) { intercept(key) }
+        val consumed = focused && gate.interceptKey(device.descriptor, key, down, fresh) { intercept(device.descriptor, key) }
         if (gate.update(device.descriptor, key, Channel.KEY, down, event.eventTime, fresh))
-            button(device.name, key, event.eventTime)
+            button(device.name, device.descriptor, key, event.eventTime)
         return consumed
     }
 
@@ -111,13 +111,13 @@ internal class AndroidGamepadInput(
             if (rightTrigger >= triggerThreshold(PadButton.R2, previous)) add(PadButton.R2)
         }
         motion[event.deviceId] = current
-        val consumed = focused && (learning || (previous + current).any(intercept))
+        val consumed = focused && (learning || (previous + current).any { intercept(device.descriptor, it) })
         val fresh = focused && event.eventTime >= cutoverAt
         for (direction in previous - current)
             gate.update(device.descriptor, direction, Channel.HAT, false, event.eventTime, fresh)
         for (direction in current - previous) {
             if (gate.update(device.descriptor, direction, Channel.HAT, true, event.eventTime, fresh))
-                button(device.name, direction, event.eventTime)
+                button(device.name, device.descriptor, direction, event.eventTime)
         }
         if (learning && fresh && current.isEmpty() && previous.isEmpty()) {
             val sample = observedAxes.mapNotNull { axis ->

@@ -86,7 +86,7 @@ class RemoteProfileTest {
         bridge.playbackDestination = { _, _, _ -> "Saved laptop" }
         val live = mutableListOf<MappingAction>()
         bridge.bankCameraOutput = { _, _, action -> live += action }
-        bridge.desktopOutput = { error("Unexpected desktop command during test") }
+        bridge.desktopOutput = { _, _ -> error("Unexpected desktop command during test") }
         fun preview(key: SonyKey): Pair<String, String>? {
             var result: Pair<String, String>? = null
             Edge.entries.forEach { edge -> bridge.preview(SonyEvent(key, edge)) { _, action, target -> result = action to target } }
@@ -124,6 +124,30 @@ class RemoteProfileTest {
         assertEquals(1, sent.size)
     }
 
+    @Test fun registeredGripOverrideKeepsDryRunAndExtendedControlGates() {
+        val camera = DjiSession(1, ByteArray(6), { 100L }, { _, _ -> error("Unexpected camera transport") }, {}, {})
+        val bridge = BridgeCoordinator(camera, {})
+        val assigned = mutableListOf<SonyKey>()
+        val legacy = mutableListOf<SonyKey>()
+        bridge.registeredSonyOutput = { key ->
+            if (key == SonyKey.AF_ON) false else {
+                assigned += key
+                true
+            }
+        }
+        bridge.sonyCameraOutput = { key, _, _ -> legacy += key }
+
+        bridge.preview(SonyEvent(SonyKey.MOVIE, Edge.PRESS)) { _, _, _ -> }
+        bridge.accept(SonyEvent(SonyKey.C1, Edge.PRESS))
+        assertTrue(assigned.isEmpty())
+        bridge.accept(SonyEvent(SonyKey.MOVIE, Edge.PRESS))
+        bridge.accept(SonyEvent(SonyKey.MOVIE, Edge.HOLD))
+        bridge.accept(SonyEvent(SonyKey.MOVIE, Edge.RELEASE))
+        bridge.accept(SonyEvent(SonyKey.AF_ON, Edge.PRESS))
+        assertEquals(listOf(SonyKey.MOVIE), assigned)
+        assertEquals(listOf(SonyKey.AF_ON), legacy)
+    }
+
     @Test fun bankRoutineFollowsTheLastRockerWithoutChangingVolumeActions() {
         val camera = DjiSession(1, ByteArray(6), { 100L }, { _, _ -> error("Unexpected camera transport") }, {}, {})
         val bridge = BridgeCoordinator(camera, {})
@@ -135,8 +159,8 @@ class RemoteProfileTest {
             else if (mode == RockerMode.ZOOM) TakeMacro.START.routine else TakeMacro.STOP.routine
         }
         val actions = mutableListOf<String>()
-        bridge.sonyRoutineOutput = { actions += it.label }
-        bridge.rockerMediaOutput = { mode, action -> actions += "$mode:$action" }
+        bridge.sonyRoutineOutput = { _, routine -> actions += routine.label }
+        bridge.rockerMediaOutput = { mode, _, action -> actions += "$mode:$action" }
         fun press(key: SonyKey) {
             for (edge in Edge.entries) bridge.accept(SonyEvent(key, edge))
         }
@@ -159,8 +183,8 @@ class RemoteProfileTest {
         val bridge = BridgeCoordinator(camera, {})
         bridge.wholeGripRouting = { true }
         bridge.rideMarkerKey = { SonyKey.MOVIE }
-        bridge.mediaOutput = { error("Unexpected phone media") }
-        bridge.desktopOutput = { error("Unexpected desktop media") }
+        bridge.mediaOutput = { _, _ -> error("Unexpected phone media") }
+        bridge.desktopOutput = { _, _ -> error("Unexpected desktop media") }
         bridge.combinedOutput = { error("Unexpected combined action") }
         val actions = mutableListOf<SessionAction>()
         bridge.sessionOutput = actions::add
@@ -220,10 +244,10 @@ class RemoteProfileTest {
         }
         bridge.sonyRoutine = { key -> TakeMacro.STOP.routine.takeIf { key == SonyKey.C1 } }
         bridge.routineDestination = { "Ride camera\nSaved computer · Reconnect computer" }
-        bridge.sonyRoutineOutput = { error("Unexpected macro") }
+        bridge.sonyRoutineOutput = { _, _ -> error("Unexpected macro") }
         bridge.combinedOutput = { error("Unexpected combined action") }
         bridge.rockerCameraOutput = { error("Unexpected camera action") }
-        bridge.desktopOutput = { error("Unexpected desktop action") }
+        bridge.desktopOutput = { _, _ -> error("Unexpected desktop action") }
 
         var cameraName = "Ride camera"
         bridge.cameraDestination = { cameraName }
@@ -251,8 +275,8 @@ class RemoteProfileTest {
         bridge.playbackDestination = { _, _, action ->
             if (action == MediaMappingAction.LIKE_TRACK) "Spotify" else "Other player"
         }
-        bridge.mediaOutput = { error("Preview sent a phone media command") }
-        bridge.rockerMediaOutput = { _, _ -> error("Preview sent a bank media command") }
+        bridge.mediaOutput = { _, _ -> error("Preview sent a phone media command") }
+        bridge.rockerMediaOutput = { _, _, _ -> error("Preview sent a bank media command") }
         fun preview(key: SonyKey): Pair<String, String>? {
             var result: Pair<String, String>? = null
             Edge.entries.forEach { edge ->
@@ -284,8 +308,8 @@ class RemoteProfileTest {
         ).toMutableMap()
         coordinator.rockerRoute = routes::getValue
         coordinator.rockerCameraOutput = { calls.add("camera:$it") }
-        coordinator.desktopOutput = { calls.add("desktop:$it") }
-        coordinator.mediaOutput = { calls.add("phone:$it") }
+        coordinator.desktopOutput = { _, action -> calls.add("desktop:$action") }
+        coordinator.mediaOutput = { _, action -> calls.add("phone:$action") }
         coordinator.combinedOutput = { calls.add("movie") }
         coordinator.selectProfile(RemoteProfile.COMBINED)
 
@@ -333,7 +357,7 @@ class RemoteProfileTest {
             }
         }
         coordinator.selectProfile(RemoteProfile.ANDROID_MEDIA)
-        coordinator.mediaOutput = { actions.add(it) }
+        coordinator.mediaOutput = { _, action -> actions.add(action) }
         coordinator.setMediaMapping(SonyKey.SHUTTER_HALF, MediaMappingAction.PLAY_PAUSE)
         coordinator.setMediaMapping(SonyKey.SHUTTER_FULL, MediaMappingAction.NEXT_TRACK)
 
@@ -360,8 +384,8 @@ class RemoteProfileTest {
         val coordinator = BridgeCoordinator(camera, {})
         val android = mutableListOf<MediaMappingAction>()
         val desktop = mutableListOf<MediaMappingAction>()
-        coordinator.mediaOutput = { android.add(it) }
-        coordinator.desktopOutput = { desktop.add(it) }
+        coordinator.mediaOutput = { _, action -> android.add(action) }
+        coordinator.desktopOutput = { _, action -> desktop.add(action) }
         val androidProfile = RemoteProfile.ANDROID_MEDIA
         val desktopProfile = RemoteProfile.DESKTOP_MEDIA
         val addedKeys = listOf(SonyKey.FOCUS_FAR, SonyKey.FOCUS_NEAR, SonyKey.AF_ON, SonyKey.SHUTTER_HALF)
@@ -434,8 +458,8 @@ class RemoteProfileTest {
         val coordinator = BridgeCoordinator(camera, {})
         val android = mutableListOf<MediaMappingAction>()
         val desktop = mutableListOf<MediaMappingAction>()
-        coordinator.mediaOutput = { android.add(it) }
-        coordinator.desktopOutput = { desktop.add(it) }
+        coordinator.mediaOutput = { _, action -> android.add(action) }
+        coordinator.desktopOutput = { _, action -> desktop.add(action) }
         coordinator.setMediaMapping(SonyKey.C1, MediaMappingAction.UNASSIGNED, RemoteProfile.DESKTOP_MEDIA)
 
         coordinator.selectProfile(RemoteProfile.DESKTOP_MEDIA)
@@ -468,7 +492,7 @@ class RemoteProfileTest {
         video.receive(DjiProtocol.Frame(0, 8, 0x1D, 2, ByteArray(38).apply { this[0] = 1; this[1] = 1 }))
         val coordinator = BridgeCoordinator(video, {})
         val mediaActions = mutableListOf<MediaMappingAction>()
-        coordinator.mediaOutput = { mediaActions.add(it) }
+        coordinator.mediaOutput = { _, action -> mediaActions.add(action) }
         coordinator.setMapping(SonyKey.WIDE, MappingAction.CAPTURE_PHOTO)
         coordinator.setMediaMapping(SonyKey.WIDE, MediaMappingAction.NEXT_TRACK)
         coordinator.selectProfile(RemoteProfile.ANDROID_MEDIA)
@@ -534,8 +558,8 @@ class RemoteProfileTest {
         bridge.wholeGripRouting = { true }
         bridge.rockerRoute = { RockerRoute.defaults(if (it == RockerMode.ZOOM) RockerTarget.ANDROID else RockerTarget.DESKTOP) }
         val calls = mutableListOf<String>()
-        bridge.rockerMediaOutput = { bank, action -> calls.add("$bank:$action") }
-        bridge.desktopOutput = { calls.add("desktop:$it") }
+        bridge.rockerMediaOutput = { bank, _, action -> calls.add("$bank:$action") }
+        bridge.desktopOutput = { _, action -> calls.add("desktop:$action") }
         bridge.combinedOutput = { error("Combined fan-out must stay off in bank mode") }
         fun event(key: SonyKey, edge: Edge = Edge.PRESS) = bridge.accept(SonyEvent(key, edge))
 

@@ -31,19 +31,21 @@ Each row is an example assignment. You choose what each button does in your acti
 ## Set up your first button
 
 1. Install the [signed preview APK](https://github.com/subtlesayak/OpenBridge/releases/latest). Earlier previews signed with the same certificate can update in place.
-2. Open **Devices → Choose a device** for inputs or **Devices → Outputs → Add output** for outputs. The device lists show connected hardware. For an X4, join its Wi-Fi in Android, choose **Insta360 X4**, then tap **Check X4 connection**.
-3. Open **Settings → Test a button** and press your remote. OpenBridge shows the detected input and its destination with actions paused. Tap **Assign** to choose what it does.
-4. Open **Remote** to change assignments, set up the four phone buttons, or build a routine. Open **Sessions** for ride logs and GPX, CSV, and JSON exports.
+2. Open **Devices**, tap **+**, and choose **Input device** or **Output device**. Select a discovered device or follow its connection guide. For an X4, join its Wi-Fi in Android, choose **Insta360 X4**, then tap **Check X4 connection**.
+3. Open **Settings → Test a button** and press your remote with actions paused. Tap **Assign** to choose what it does. Use **Add output** to send the same press to more than one device.
+4. Use **Assignments** for saved controls and **Routines** for reusable action sequences. The four on-screen buttons are under **Devices → Outputs**. Find ride logs and GPX, CSV, or JSON exports under **Settings → Ride sessions**.
 
 ## Profiles, routines, and compatibility
 
-Use **Remote → More options → Routine sharing** if you want several physical remotes to run the same saved routine. Phone buttons use the same action and routine definitions. Profile files carry mappings and routine steps. Select local destinations again when an import shows **Reassign**.
+Use **Routines → Action sharing** to let several inputs reuse an action or routine. Phone buttons use the same picker as connected inputs. Portable profile files carry routines and profile mappings. When an import shows **Reassign**, choose the local destination again. Assignments tied to specific registered devices stay on the original installation.
 
 Start a routine from a button, **Run now**, a countdown, a schedule, or a confirmed DJI recording event. Set a timeout and a stop-or-continue choice for each step. Android alarm access enables clock-time wake-up for an armed routine. An app shortcut requested while the phone is locked uses a tap-to-open notification.
 
-Camera controls depend on what the selected model reports. The DJI Osmo Action 6 and Insta360 X4 have physical capture results. Sony Wi-Fi actions are available when the camera advertises them. DJI Action 4, Action 5 Pro, and Osmo 360 profiles await hardware verification. Standard controllers and keyboards depend on the input events Android delivers.
+Camera controls depend on what the selected model reports. The DJI Osmo Action 6 and Insta360 X4 have physical capture results. Sony Wi-Fi actions are available when the camera advertises them. DJI Action 4, Action 5 Pro, and Osmo 360 profiles await hardware verification.
 
-For a compatible Gadgetbridge watch, open **Devices → Choose a device → Gadgetbridge watch**. Copy the broadcast action into Gadgetbridge’s **Broadcast message to send**, enable **Send broadcast** for the gesture, and assign a saved routine. A directly paired Casio uses its own OpenBridge input. [Gadgetbridge button documentation](https://gadgetbridge.org/internals/automations/intents-gadget/#huami-gadgets-with-a-button)
+Android reports standard controller and keyboard input while OpenBridge has focus. **Settings → Inspect nearby Bluetooth devices** shows advertisements and exposed service details. Assigning controls requires a supported adapter.
+
+For a compatible Gadgetbridge watch, open **Devices → + → Input device** and choose the Gadgetbridge guide. Copy the broadcast action into Gadgetbridge’s **Broadcast message to send**, enable **Send broadcast** for the gesture, and assign a saved routine. A directly paired Casio uses its own OpenBridge input. [Gadgetbridge button documentation](https://gadgetbridge.org/internals/automations/intents-gadget/#huami-gadgets-with-a-button)
 
 ## Cameraderie
 
@@ -59,4 +61,4 @@ Use JDK 21, Android SDK 37.2, and the checksum-pinned Gradle 9.6.0 wrapper. Open
 
 Run one Gradle build at a time. Keep signing material and local configuration outside the repository.
 
-[Third-party notices](THIRD_PARTY_NOTICES.md) · [Implementation provenance](docs/IMPLEMENTATION_PROVENANCE.md) · [Insta360 OSC reference](https://github.com/Insta360Develop/Insta360_OSC) · [Report an issue](https://github.com/subtlesayak/OpenBridge/issues/new)
+[Third-party notices](THIRD_PARTY_NOTICES.md) · [Architecture and verification](docs/UNIVERSAL_DEVICE_REFACTOR.md) · [Implementation provenance](docs/IMPLEMENTATION_PROVENANCE.md) · [Insta360 OSC reference](https://github.com/Insta360Develop/Insta360_OSC) · [Report an issue](https://github.com/subtlesayak/OpenBridge/issues/new)

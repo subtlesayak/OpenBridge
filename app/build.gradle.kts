@@ -9,7 +9,7 @@ android {
         applicationId = "app.gripbridge"
         minSdk = 31
         targetSdk = 37
-        versionCode = 130
+        versionCode = 132
         versionName = "0.9.0-dev"
         testInstrumentationRunner = "app.gripbridge.NativeChecks"
     }

@@ -7,9 +7,9 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
     private val desktopMappings = mutableMapOf<SonyKey, MediaMappingAction>()
     private val press = RemoteActionPress()
     var profile = RemoteProfile.CAMERA; private set
-    internal var mediaOutput: (MediaMappingAction) -> Unit = {}
-    internal var desktopOutput: (MediaMappingAction) -> Unit = {}
-    internal var rockerMediaOutput: (RockerMode, MediaMappingAction) -> Unit = { _, action -> mediaOutput(action) }
+    internal var mediaOutput: (SonyKey, MediaMappingAction) -> Unit = { _, _ -> }
+    internal var desktopOutput: (SonyKey, MediaMappingAction) -> Unit = { _, _ -> }
+    internal var rockerMediaOutput: (RockerMode, SonyKey, MediaMappingAction) -> Unit = { _, key, action -> mediaOutput(key, action) }
     internal var combinedOutput: () -> Unit = {}
     internal var combinedPreview: () -> String = { "Configured targets" }
     internal var playbackDestination: (RemoteProfile, RockerMode?, MediaMappingAction?) -> String =
@@ -18,7 +18,8 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
     internal var sessionOutput: (SessionAction) -> Unit = {}
     internal var sonyRoutine: (SonyKey) -> RoutineRef? = { null }
     internal var bankRoutine: (RockerMode, SonyKey) -> RoutineRef? = { _, _ -> null }
-    internal var sonyRoutineOutput: (RoutineRef) -> Unit = {}
+    internal var registeredSonyOutput: (SonyKey) -> Boolean = { false }
+    internal var sonyRoutineOutput: (SonyKey, RoutineRef) -> Unit = { _, _ -> }
     internal var routineLabel: (RoutineRef) -> String = RoutineRef::label
     internal var routineDestination: (RoutineRef) -> String = { "" }
     internal var sonyShutterBlock: () -> String? = { null }
@@ -111,6 +112,7 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
         if (!remoteActionsArmed) { log("${event.key} ${event.edge}: logged only during Sony pairing"); return }
         if (event.key == rideMarkerKey()) {
             if (press.ready(event, zoomThreshold)) {
+                if (learnAssignment == null && registeredSonyOutput(event.key)) return
                 val action = SessionAction.ADD_HIGHLIGHT
                 route(event.key, action.label, "Ride session") { sessionOutput(action) }
             }
@@ -121,10 +123,13 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
             return
         }
         if (!press.ready(event, zoomThreshold)) return
+        val configuredControl = profile != RemoteProfile.CAMERA || extendedControls ||
+            event.key !in setOf(SonyKey.C1, SonyKey.SHUTTER_FULL)
+        if (configuredControl && learnAssignment == null && registeredSonyOutput(event.key)) return
         val routine = sonyRoutine(event.key)
         if (routine != null) {
             val destination = if (learnAssignment == null) "" else routineDestination(routine).ifBlank { "Routine" }
-            route(event.key, routineLabel(routine), destination) { sonyRoutineOutput(routine) }
+            route(event.key, routineLabel(routine), destination) { sonyRoutineOutput(event.key, routine) }
             return
         }
         if (profile == RemoteProfile.COMBINED) {
@@ -138,7 +143,7 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
             val action = mediaMapping(event.key, profile)
             route(event.key, action.label(), playbackDestination(profile, null, action)) {
                 if (action != MediaMappingAction.UNASSIGNED) {
-                    if (profile == RemoteProfile.DESKTOP_MEDIA) desktopOutput(action) else mediaOutput(action)
+                    if (profile == RemoteProfile.DESKTOP_MEDIA) desktopOutput(event.key, action) else mediaOutput(event.key, action)
                 }
             }
             return
@@ -180,6 +185,7 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
         }
         if (rocker != null && rocker != bank) return
         if (!press.ready(event, 0)) return
+        if (learnAssignment == null && registeredSonyOutput(key)) return
         val routine = if (key in bankRoutineButtons) bankRoutine(bank, key) else null
         if (routine != null) {
             val bankLabel = if (bank == RockerMode.ZOOM) "Zoom routine" else "Focus routine"
@@ -187,7 +193,7 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
                 val outputs = routineDestination(routine)
                 if (outputs.isBlank()) bankLabel else "$bankLabel\n$outputs"
             }
-            route(key, routineLabel(routine), destination) { sonyRoutineOutput(routine) }
+            route(key, routineLabel(routine), destination) { sonyRoutineOutput(key, routine) }
             return
         }
         val assignment = rockerRoute(bank)
@@ -206,7 +212,7 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
                 }
                 route(key, action.label(), "${bank.name} · ${playbackDestination(target, bank, action)}") {
                     if (action != MediaMappingAction.UNASSIGNED) {
-                        if (target == RemoteProfile.ANDROID_MEDIA) rockerMediaOutput(bank, action) else desktopOutput(action)
+                        if (target == RemoteProfile.ANDROID_MEDIA) rockerMediaOutput(bank, key, action) else desktopOutput(key, action)
                     }
                 }
             }
@@ -252,8 +258,8 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
             if (action == RockerAction.UNASSIGNED) return@route
             when (assignment.target) {
                 RockerTarget.CAMERA -> rockerCameraOutput(checkNotNull(action.camera))
-                RockerTarget.ANDROID -> rockerMediaOutput(checkNotNull(mode), checkNotNull(action.media))
-                RockerTarget.DESKTOP -> desktopOutput(checkNotNull(action.media))
+                RockerTarget.ANDROID -> rockerMediaOutput(checkNotNull(mode), key, checkNotNull(action.media))
+                RockerTarget.DESKTOP -> desktopOutput(key, checkNotNull(action.media))
                 RockerTarget.UNASSIGNED -> Unit
             }
         }
