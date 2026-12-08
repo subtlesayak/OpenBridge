@@ -49,35 +49,76 @@ internal class Insta360Camera(
                 !it.hasGateway() && it.destination.prefixLength > 0 && it.destination.contains(address)
             } == true
 
-    fun connect() {
+    fun connect(acceptCamera: (String) -> Boolean) {
         if (busy) return
         link = null
-        val network = connectivity.allNetworks.singleOrNull(::onCameraNetwork)
-        if (network == null) {
-            status = "Join the X4’s Wi-Fi in Android Settings and try again."
-            return
-        }
-        val client = OkHttpClient.Builder().socketFactory(network.socketFactory).proxy(Proxy.NO_PROXY)
-            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
         status = "Checking Insta360 X4…"
-        run(client, SystemClock.elapsedRealtime() + 8_000, { osc ->
-            val identity = osc.identity()
-            osc.state()
-            identity
-        }) { result ->
-            val identity = result.getOrNull()?.takeIf { onCameraNetwork(network) }
-            link = identity?.let { Link(network, client, it) }
+        verifyCamera(acceptCamera) { result ->
+            link = result.getOrNull()
             if (link != null) {
                 readyAtNanos = SystemClock.elapsedRealtimeNanos()
                 onVerifiedConnection()
+                status = "Insta360 X4 connected"
+            } else {
+                status = result.exceptionOrNull()?.message ?: "Couldn’t verify the X4 connection."
             }
-            status = if (identity != null) "Insta360 X4 connected"
-                else result.exceptionOrNull()?.message ?: "Camera Wi-Fi disconnected."
+        }
+    }
+
+    /** Read the joined network without adopting its camera or changing an existing link. */
+    inner class Discovery internal constructor() : AutoCloseable {
+        var cameraKey: String? = null
+            private set
+        var message: String? = null
+            private set
+        private val task = when {
+            busy -> {
+                message = "Wait for the current X4 operation to finish."
+                null
+            }
+            key != null -> {
+                message = "Select the connected X4 from Available now."
+                null
+            }
+            else -> verifyCamera({ true }) { result ->
+                cameraKey = result.getOrNull()?.also { it.client.connectionPool.evictAll() }?.key
+                message = result.exceptionOrNull()?.message
+            }
+        }
+        val searching get() = task != null && operation === task
+
+        override fun close() {
+            if (searching) cancel()
+        }
+    }
+
+    fun discover() = Discovery()
+
+    private fun verifyCamera(acceptCamera: (String) -> Boolean, finish: (Result<Link>) -> Unit): Operation? {
+        val network = connectivity.allNetworks.singleOrNull(::onCameraNetwork)
+        if (network == null) {
+            finish(Result.failure(IOException("Join the X4’s Wi-Fi in Android Settings and try again.")))
+            return null
+        }
+        val client = OkHttpClient.Builder().socketFactory(network.socketFactory).proxy(Proxy.NO_PROXY)
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+        return run(client, SystemClock.elapsedRealtime() + 8_000, { osc ->
+            val identity = osc.identity()
+            if (!acceptCamera(identity)) throw IOException("Join the saved X4’s Wi-Fi, or use Add devices for this camera.")
+            osc.state()
+            identity
+        }) { result ->
+            finish(result.mapCatching { identity ->
+                if (!onCameraNetwork(network)) throw IOException("Camera Wi-Fi disconnected.")
+                Link(network, client, identity)
+            }.onFailure {
+                client.connectionPool.evictAll()
+            })
         }
     }
 
     fun capture(expectedKey: String, photo: Boolean, recording: Boolean, deadline: Long,
-                complete: (TargetDelivery) -> Unit) {
+                complete: (TargetDelivery) -> Unit): (() -> Unit)? {
         val method = when {
             photo -> "camera.takePicture"
             recording -> "camera.startCapture"
@@ -86,7 +127,7 @@ internal class Insta360Camera(
         val waiting = if (photo) "Taking photo…" else if (recording) "Starting recording…" else "Stopping recording…"
         val confirmed = if (photo) "X4 confirmed the photo." else if (recording) "X4 confirmed recording started."
             else "X4 confirmed recording stopped."
-        control(expectedKey, deadline, waiting, confirmed, complete) { osc ->
+        return control(expectedKey, deadline, waiting, confirmed, complete) { osc ->
             val state = osc.state()
             if (photo || recording) {
                 val card = state.optString("_cardState")
@@ -97,12 +138,11 @@ internal class Insta360Camera(
         }
     }
 
-    fun selectMode(expectedKey: String, mode: ShootingMode, deadline: Long, complete: (TargetDelivery) -> Unit) {
+    fun selectMode(expectedKey: String, mode: ShootingMode, deadline: Long, complete: (TargetDelivery) -> Unit) =
         control(expectedKey, deadline, "Selecting ${mode.label} mode…", "X4 confirmed ${mode.label} mode.", complete) { osc ->
             osc.state()
             osc.selectStandardMode(mode)
         }
-    }
 
     fun readPresetChoices(expectedKey: String, finish: (Result<X4PresetChoices>) -> Unit) {
         val current = link
@@ -116,33 +156,38 @@ internal class Insta360Camera(
         }, finish)
     }
 
-    fun applyPreset(expectedKey: String, preset: X4Preset, deadline: Long, complete: (TargetDelivery) -> Unit) {
+    fun applyPreset(expectedKey: String, preset: X4Preset, deadline: Long, complete: (TargetDelivery) -> Unit) =
         control(expectedKey, deadline, "Applying X4 shooting preset…", "X4 confirmed the shooting preset.", complete) {
             it.applyPreset(preset)
         }
-    }
 
     private fun control(expectedKey: String, deadline: Long, waiting: String, confirmed: String,
-                        complete: (TargetDelivery) -> Unit, action: (Operation) -> Unit) {
+                        complete: (TargetDelivery) -> Unit, action: (Operation) -> Unit): (() -> Unit)? {
         val current = link
         if (current == null || expectedKey != key) {
             complete(TargetDelivery.failed("Reconnect the assigned Insta360 X4."))
-            return
+            return null
         }
         if (busy) {
             complete(TargetDelivery.failed("The Insta360 X4 is busy."))
-            return
+            return null
         }
         status = waiting
-        run(current.client, deadline, { it.deliver(expectedKey, confirmed, action) }) { result ->
+        val task = run(current.client, deadline, { it.deliver(expectedKey, confirmed, action) }) { result ->
             val delivery = result.getOrElse { TargetDelivery.failed(it.message ?: "Could not check the X4 connection.") }
             status = delivery.detail
             complete(delivery)
         }
+        return {
+            if (operation === task) {
+                cancel()
+                status = "Camera request interrupted. Check the camera to verify the result."
+            }
+        }
     }
 
     private fun <T> run(client: OkHttpClient, deadline: Long, work: (Operation) -> T,
-                        finish: (Result<T>) -> Unit) {
+                        finish: (Result<T>) -> Unit): Operation {
         val task = Operation(client, deadline)
         operation = task
         worker.execute {
@@ -154,6 +199,7 @@ internal class Insta360Camera(
                 }
             }
         }
+        return task
     }
 
     fun cancel() {

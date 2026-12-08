@@ -98,7 +98,7 @@ class SonyRoutineProbe {
 
             fun expect(method: String) {
                 check(methods.poll(4, TimeUnit.SECONDS) == method) { bridge.takeMacroFeedback }
-                waitFor { bridge.takeMacroFeedback.contains("Sony Wi-Fi camera · Sent") }
+                waitFor { bridge.takeMacroFeedback.contains("Sony Wi-Fi camera · Acknowledged") }
                 check(methods.poll(250, TimeUnit.MILLISECONDS) == null) { "The camera command was sent twice." }
             }
             runner.runOnMainSync { bridge.pressPhoneButton(PadButton.PHONE_1) }

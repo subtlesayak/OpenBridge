@@ -54,20 +54,26 @@ internal class ObsPanel(
             configure(service)
             return
         }
-        val actions = arrayOf("Check recording status", "Switch program scene", "Mute input", "Unmute input",
-            "Edit connection", "Forget connection")
-        MaterialAlertDialogBuilder(activity).setTitle("OBS Studio").setItems(actions) { _, choice ->
-            when (choice) {
-                0 -> execute(service, ObsAction.Status)
-                1 -> namedAction("Switch program scene", "Scene name") { execute(service, ObsAction.Scene(it)) }
-                2, 3 -> namedAction(actions[choice], "Input name") { execute(service, ObsAction.Mute(it, choice == 2)) }
-                4 -> configure(service)
-                5 -> MaterialAlertDialogBuilder(activity).setTitle("Forget OBS connection?")
+        val actions: List<Pair<String, () -> Unit>> = listOf(
+            "Check recording status" to { execute(service, ObsAction.Status) },
+            "Start recording" to { execute(service, ObsAction.Recording(true)) },
+            "Stop recording" to { execute(service, ObsAction.Recording(false)) },
+            "Switch program scene" to {
+                namedAction("Switch program scene", "Scene name") { execute(service, ObsAction.Scene(it)) }
+            },
+            "Mute input" to { namedAction("Mute input", "Input name") { execute(service, ObsAction.Mute(it, true)) } },
+            "Unmute input" to { namedAction("Unmute input", "Input name") { execute(service, ObsAction.Mute(it, false)) } },
+            "Edit connection" to { configure(service) },
+            "Forget connection" to {
+                MaterialAlertDialogBuilder(activity).setTitle("Forget OBS connection?")
                     .setNegativeButton("Cancel", null).setPositiveButton("Forget") { _, _ ->
                         if (!service.forgetObs()) error("Couldn't forget the OBS connection.")
                     }.show()
-            }
-        }.setNegativeButton("Close", null).show()
+            },
+        )
+        MaterialAlertDialogBuilder(activity).setTitle("OBS Studio")
+            .setItems(actions.map { it.first }.toTypedArray()) { _, choice -> actions[choice].second() }
+            .setNegativeButton("Close", null).show()
     }
 
     private fun execute(service: BridgeService, action: ObsAction) {

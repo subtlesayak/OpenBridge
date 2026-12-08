@@ -54,13 +54,15 @@ internal class ObsOutput(
 ) {
     private var current: Operation? = null
 
-    /** Run on the owner thread. One explicit request gets one authenticated connection. */
-    fun execute(credentials: ObsCredentials, action: ObsAction, deadlineMs: Long, complete: (TargetDelivery) -> Unit): Boolean {
-        if (current != null) return false
+    /** Run on the owner thread. The returned handle cancels only this authenticated request. */
+    fun execute(
+        credentials: ObsCredentials, action: ObsAction, deadlineMs: Long, complete: (TargetDelivery) -> Unit,
+    ): (() -> Unit)? {
+        if (current != null) return null
         val run = Operation(credentials, action, deadlineMs, complete)
         current = run
         run.start()
-        return true
+        return { if (current === run) cancel() }
     }
 
     fun cancel() {

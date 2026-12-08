@@ -7,6 +7,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import app.gripbridge.BridgeService
 import app.gripbridge.BridgeService.IdentifiedControl.Watch
+import app.gripbridge.interop.LegacyDeviceRegistrations
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
 internal class CasioSetupPanel(
@@ -36,7 +37,7 @@ internal class CasioSetupPanel(
         var press: Watch? = null
 
         fun stopTest() {
-            if (testWatch != null) service.stopInputIdentification()
+            if (testWatch != null) service.stopInputIdentification(clearResults = true)
             testWatch = null
             testProfile = null
         }
@@ -47,7 +48,8 @@ internal class CasioSetupPanel(
                 !service.hasPermissions() || !service.bluetoothEnabled || !service.active -> startBridge()
                 testWatch == null -> {
                     val watch = service.casioWatchAddress ?: return@action
-                    if (service.startInputIdentification()) {
+                    val device = service.registeredDevices()[LegacyDeviceRegistrations.watchRef(watch)] ?: return@action
+                    if (service.startInputIdentification(device.id)) {
                         testWatch = watch
                         testProfile = service.activeRemoteProfile.id
                     } else {

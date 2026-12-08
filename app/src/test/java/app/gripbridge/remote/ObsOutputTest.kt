@@ -14,6 +14,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.ByteString
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -41,8 +42,10 @@ class ObsOutputTest {
         val runner = TakeMacroRunner({ 100L }) {}
         val requests = mutableListOf<String>()
         var obsStarts = 0
-        val cameraStep = TakeMacroRunner.Step("Camera", MacroStepPolicy(6)) { _, finish -> record(finish) }
-        val obsStep = TakeMacroRunner.Step("OBS", MacroStepPolicy(4)) { _, finish ->
+        val cameraStep = TakeMacroRunner.Step("Camera", MacroStepPolicy(6), observesCompletion = true) { _, finish ->
+            record(finish)
+        }
+        val obsStep = TakeMacroRunner.Step("OBS", MacroStepPolicy(4), observesCompletion = true) { _, finish ->
             obsStarts++
             finish(exchange(ObsAction.Recording(true)) { socket, request ->
                 val type = request["requestType"].asString
@@ -83,11 +86,21 @@ class ObsOutputTest {
         assertNotNull(ObsAddress.parse("192.168.1.10", 4455))
     }
 
-    @Test fun recordingWaitsForAuthenticatedReadbackAndSendsOneMutation() {
+    @Test fun recordingIgnoresUnsolicitedEventsAndWaitsForMatchingReadback() {
         val requests = mutableListOf<String>()
         val result = exchange(ObsAction.Recording(true)) { socket, request ->
             val type = request["requestType"].asString
             requests += type
+            if (type == "StartRecord") {
+                socket.send(packet(5, JsonObject().apply {
+                    addProperty("eventType", "RecordStateChanged")
+                    add("eventData", JsonObject().apply { addProperty("outputActive", true) })
+                }))
+            }
+            if (requests.size == 3) {
+                val stale = request.deepCopy().apply { addProperty("requestId", "1") }
+                reply(socket, stale, JsonObject().apply { addProperty("outputActive", true) })
+            }
             val data = JsonObject().apply {
                 if (type == "GetRecordStatus") addProperty("outputActive", requests.size >= 4)
             }
@@ -95,6 +108,29 @@ class ObsOutputTest {
         }
         assertEquals(result.detail, TargetDelivery.State.ACKNOWLEDGED, result.state)
         assertEquals(listOf("GetRecordStatus", "StartRecord", "GetRecordStatus", "GetRecordStatus"), requests)
+    }
+
+    @Test fun cancelHandleClosesOnlyItsOwnOperation() {
+        val sockets = mutableListOf<PendingSocket>()
+        val output = ObsOutput(now = { 0L }, post = { it() }, schedule = { _, _ -> {} }, open = { _, _ ->
+            PendingSocket().also { sockets.add(it) }
+        })
+        val credentials = ObsCredentials(checkNotNull(ObsAddress.parse("10.0.0.1", 4455)), "fixture-password")
+        fun start() = output.execute(credentials, ObsAction.Recording(true), 3000) {
+            fail("A canceled request must not receive a receipt.")
+        }
+
+        val first = checkNotNull(start())
+        assertNull(start())
+        first()
+        assertTrue(sockets.single().canceled)
+
+        val second = checkNotNull(start())
+        first()
+        assertFalse(sockets.last().canceled)
+        assertNull(start())
+        second()
+        assertTrue(sockets.last().canceled)
     }
 
     @Test fun authenticatedRecordingLossAfterCommandIsUnconfirmedAndNeverRetried() {
@@ -189,6 +225,7 @@ class ObsOutputTest {
                         val data = packet.getAsJsonObject("d")
                         when (packet["op"].asInt) {
                             1 -> {
+                                assertEquals(0, data["eventSubscriptions"].asInt)
                                 if (data["authentication"].asString != "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4=") {
                                     webSocket.close(4009, "Invalid challenge response")
                                     return
@@ -238,4 +275,16 @@ class ObsOutputTest {
         addProperty("op", op)
         add("d", data)
     }.toString()
+
+    private class PendingSocket : WebSocket {
+        var canceled = false
+            private set
+
+        override fun request(): Request = error("No request is expected before authentication.")
+        override fun queueSize() = 0L
+        override fun send(text: String): Boolean = error("No message is expected before authentication.")
+        override fun send(bytes: ByteString): Boolean = error("No binary message is expected.")
+        override fun close(code: Int, reason: String?): Boolean = error("Use the operation's cancellation handle.")
+        override fun cancel() { canceled = true }
+    }
 }

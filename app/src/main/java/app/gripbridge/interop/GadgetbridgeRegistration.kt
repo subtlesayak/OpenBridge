@@ -13,13 +13,17 @@ internal object GadgetbridgeRegistration {
         GadgetbridgeGesture.LONG -> Gesture.LONG_PRESS
     }
 
-    val descriptor = DeviceRegistration(
+    private val descriptor = DeviceRegistration(
         ref,
         "Gadgetbridge watch",
-        DeviceCapabilities(controls = listOf(
-            Control(button, "Watch button", GadgetbridgeGesture.entries.mapTo(mutableSetOf(), ::normalizedGesture)),
-        )),
+        DeviceCapabilities(
+            controls = listOf(Control(button, "Watch button", GadgetbridgeGesture.entries.mapTo(mutableSetOf(), ::normalizedGesture))),
+            inputDelivery = InputDelivery.COMPANION_FORWARDING,
+        ),
     )
+
+    fun saved(enabled: Boolean, configured: Boolean): DeviceRegistration? =
+        descriptor.takeIf { configured || enabled }?.copy(enabled = enabled)
 
     fun input(device: DeviceId, gesture: GadgetbridgeGesture, receivedAtNanos: Long) =
         InputEvent(Trigger(device, button, normalizedGesture(gesture)), receivedAtNanos)

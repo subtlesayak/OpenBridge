@@ -34,6 +34,7 @@ import app.gripbridge.core.sonyRoutineKey
 import app.gripbridge.core.bankRoutineButtons
 import app.gripbridge.core.bankRoutineKey
 import app.gripbridge.core.rideMarkerKeys
+import app.gripbridge.interop.RoutinePlan
 import java.io.InputStream
 import java.io.StringWriter
 import java.util.Properties
@@ -63,6 +64,7 @@ internal object PortableRemoteProfile {
     private const val ROUTINE_SHARING_VERSION = "opengrip-profile-19"
     private const val CASIO_HOLD_VERSION = "opengrip-profile-20"
     private const val LOCAL_CASIO_DESTINATION_VERSION = "opengrip-profile-21"
+    private const val DEVICE_ROUTINE_VERSION = "opengrip-profile-22"
     const val DESKTOP_REASSIGN = "desktop_target_needs_assignment"
     private val fields = buildMap<String, (String) -> Any?> {
         fun choices(key: String, options: List<Enum<*>>) {
@@ -160,6 +162,7 @@ internal object PortableRemoteProfile {
             put("${prefix}_mic_receiver_serial") { null }
             choices("${prefix}_order", RoutineOrder.entries)
             put("${prefix}_steps") { value -> value.takeIf { RoutineStepKind.parseOrder(it) != null } }
+            put("${prefix}_${RoutinePlan.FIELD}") { value -> RoutinePlan.portable(value, RoutineStepKind.slots) }
             put("${prefix}_name") { it.trim().takeIf(::validName) }
             for (step in listOf("camera", "phone", "obs", "ride", "mic", "tasker", "wake", "desktop")) {
                 number("${prefix}_${step}_timeout", 1..30)
@@ -192,6 +195,7 @@ internal object PortableRemoteProfile {
         }
         val values = Properties().apply {
             setProperty("format", when {
+                portable.keys.any { it.endsWith("_${RoutinePlan.FIELD}") } -> DEVICE_ROUTINE_VERSION
                 CasioHoldSlot.entries.any { slot ->
                     val command = CasioCnctAction.fromPreference(portable[slot.actionKey] as? String).command
                     (command as? CnctCommand.Shortcut)?.requiresLocalDestination == true
@@ -245,7 +249,9 @@ internal object PortableRemoteProfile {
             setOf(VERSION, PINNED_CAMERA_VERSION, ROUTINE_CAMERA_VERSION, ROUTINE_DESKTOP_VERSION,
                 GRIP_CAMERA_VERSION, BANK_CAMERA_VERSION, CNCT_CAMERA_VERSION, CONTROLLER_PLAYER_VERSION,
                 ROUTINE_PLAYER_VERSION, GADGETBRIDGE_ROUTINE_VERSION, ROUTINE_PHOTO_VERSION, ROUTINE_OBS_VERSION,
-                DESKTOP_REASSIGN_VERSION, MIC_REASSIGN_VERSION, SHARED_ACTION_VERSION, CAMERA_MODE_VERSION, X4_PRESET_VERSION, PHONE_BUTTON_VERSION, ROUTINE_SHARING_VERSION, CASIO_HOLD_VERSION, LOCAL_CASIO_DESTINATION_VERSION))
+                DESKTOP_REASSIGN_VERSION, MIC_REASSIGN_VERSION, SHARED_ACTION_VERSION, CAMERA_MODE_VERSION, X4_PRESET_VERSION,
+                PHONE_BUTTON_VERSION, ROUTINE_SHARING_VERSION, CASIO_HOLD_VERSION, LOCAL_CASIO_DESTINATION_VERSION,
+                DEVICE_ROUTINE_VERSION))
         val name = values.getProperty("name")?.trim()
         require(name != null && validName(name))
         return Document(name, sanitize(values.stringPropertyNames().associateWith(values::getProperty)))

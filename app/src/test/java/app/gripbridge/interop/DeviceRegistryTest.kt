@@ -1,6 +1,8 @@
 package app.gripbridge.interop
 
 import app.gripbridge.core.CameraBookmark
+import app.gripbridge.mic.DjiMicUsbProtocol
+import app.gripbridge.remote.ObsAddress
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -34,6 +36,9 @@ class DeviceRegistryTest {
         val grip = devices[LegacyDeviceRegistrations.gripRef(address)]!!
         assertTrue(grip.capabilities.controls.any { it.id == ControlId("MOVIE") })
         assertTrue(grip.capabilities.actions.isEmpty())
+        assertEquals(InputDelivery.BRIDGE_RUNNING, grip.capabilities.inputDelivery)
+        assertEquals(InputDelivery.BRIDGE_RUNNING,
+            devices[LegacyDeviceRegistrations.watchRef(other)]?.capabilities?.inputDelivery)
         val camera = devices[LegacyDeviceRegistrations.djiRef(address)]!!
         assertTrue(camera.capabilities.actions.any { it.id == ActionId("camera.toggle_recording") })
         assertTrue(camera.capabilities.controls.isEmpty())
@@ -65,5 +70,111 @@ class DeviceRegistryTest {
         assertTrue(store.saved.isEmpty())
         assertTrue(DeviceRegistry(store).reconcile(emptyList()).devices.isEmpty())
         assertNotEquals(first, registry.reconcile(listOf(candidate))[ref]?.id)
+    }
+
+    @Test
+    fun deviceListShowsBothRolesForThePhoneAndKeepsRoutinesInTheActionPicker() {
+        val phone = AndroidPhoneDevice.registration(hasFlashlight = true)
+        val routines = RoutineAssignmentRouting.registration(listOf("test" to "Test routine"))
+        val remote = DeviceRegistration(
+            DeviceRef(AdapterId("test"), "remote"), "Controller",
+            DeviceCapabilities(controls = listOf(Control(ControlId("button"), "Button", setOf(Gesture.ACTIVATE)))),
+        )
+        val speaker = DeviceRegistration(
+            DeviceRef(AdapterId("test"), "speaker"), "Speaker",
+            DeviceCapabilities(actions = listOf(ActionCapability(ActionId("play"), "Play"))),
+        )
+        val directory = DeviceRegistry(Store()).reconcile(listOf(speaker, routines, phone, remote))
+        assertEquals(listOf("Controller", "Phone controls"), directory.listed(DeviceRole.INPUT).map(Device::label))
+        assertEquals(listOf("Phone controls", "Speaker"), directory.listed(DeviceRole.OUTPUT).map(Device::label))
+        assertEquals(InputDelivery.PHONE_BUTTONS, directory[phone.ref]?.capabilities?.inputDelivery)
+        assertTrue(directory[routines.ref] in DeviceAssignments.endpoints(directory.devices))
+    }
+
+    @Test
+    fun configuredCompanionKeepsItsSavedTriggerWhenTurnedOffAndBackOn() {
+        val ref = GadgetbridgeRegistration.ref
+        val store = Store()
+        val registry = DeviceRegistry(store)
+        assertNull(GadgetbridgeRegistration.saved(enabled = false, configured = false))
+
+        val enabled = checkNotNull(GadgetbridgeRegistration.saved(enabled = true, configured = true))
+        val device = checkNotNull(registry.reconcile(listOf(enabled))[ref])
+        val control = device.capabilities.controls.single()
+        val trigger = Trigger(device.id, control.id, Gesture.LONG_PRESS)
+
+        val disabled = checkNotNull(GadgetbridgeRegistration.saved(enabled = false, configured = true))
+        val paused = registry.reconcile(listOf(disabled)).listed(DeviceRole.INPUT).single()
+        assertFalse(paused.enabled)
+        assertTrue(trigger in DeviceAssignments.triggers(paused).map { it.second })
+
+        val restarted = DeviceRegistry(store).reconcile(listOf(enabled)).listed(DeviceRole.INPUT).single()
+        assertTrue(restarted.enabled)
+        assertEquals(InputDelivery.COMPANION_FORWARDING, restarted.capabilities.inputDelivery)
+        assertTrue(trigger in DeviceAssignments.triggers(restarted).map { it.second })
+        assertEquals(1, store.writes)
+    }
+
+    @Test
+    fun computerBookmarksSurviveTargetChangesAndRemovingProfileSelections() {
+        val laptop = "02:00:00:00:00:ab"
+        val desktop = "02:00:00:00:00:cd"
+        val laptopRef = checkNotNull(MediaAssignmentRouting.computerRef(laptop))
+        val desktopRef = checkNotNull(MediaAssignmentRouting.computerRef(desktop))
+        val bookmarks = mutableMapOf<String, String>()
+        val identities = Store()
+        val registry = DeviceRegistry(identities)
+        val computers = SavedComputers(bookmarks::toMap, bookmarks::putAll)
+        val first = checkNotNull(registry.reconcile(computers.reconcile(mapOf(laptop to "Laptop")))[laptopRef])
+        val assigned = Action(first.id, ActionId("media.play_pause"))
+
+        val switched = registry.reconcile(computers.reconcile(mapOf(desktop to "Desktop")))
+        assertEquals(first, switched.find(assigned.device))
+        assertNotNull(switched[desktopRef])
+        assertEquals(setOf(laptopRef.localId, desktopRef.localId), bookmarks.keys)
+
+        val restarted = DeviceRegistry(identities)
+        val restored = SavedComputers(bookmarks::toMap, bookmarks::putAll)
+        val directory = restarted.reconcile(restored.reconcile(emptyMap()))
+        assertEquals(listOf("Desktop", "Laptop"), directory.listed(DeviceRole.OUTPUT).map(Device::label))
+        assertEquals(assigned.device, directory[laptopRef]?.id)
+        assertEquals(2, identities.writes)
+    }
+
+    @Test
+    fun savedObsOffersRecordingActionsAndKeepsItsIdentityAcrossRestart() {
+        val store = Store()
+        assertNull(SavedOutputDevices.obs(null))
+        val address = checkNotNull(ObsAddress.parse("10.0.0.1", 4455))
+        val registration = checkNotNull(SavedOutputDevices.obs(address))
+        val first = DeviceRegistry(store).reconcile(listOf(registration))
+        val device = first.listed(DeviceRole.OUTPUT).single()
+        assertTrue(first.listed(DeviceRole.INPUT).isEmpty())
+        assertEquals(listOf(ActionId("obs.start_recording"), ActionId("obs.stop_recording")),
+            DeviceAssignments.endpoints(first.devices).getValue(device).map(ActionCapability::id))
+
+        val restarted = DeviceRegistry(store)
+        assertEquals(device.id, restarted.reconcile(listOf(registration))[registration.ref]?.id)
+        val replacement = checkNotNull(SavedOutputDevices.obs(ObsAddress.parse(address.ip, 4456)))
+        val reconfigured = restarted.reconcile(listOf(replacement))
+        assertNull(reconfigured.find(device.id))
+        assertNotEquals(device.id, reconfigured[replacement.ref]?.id)
+    }
+
+    @Test
+    fun savedUsbReceiverOffersClippingControlsUnderTheSameOpaqueIdentity() {
+        val receiver = DjiMicUsbProtocol.Identity("USB receiver", "1.0", "fixture-receiver-01")
+        val ref = SavedOutputDevices.receiverRef(receiver)
+        val expectedDevice = DeviceId("saved-receiver")
+        val store = Store().apply { saved = mapOf(ref.storageKey() to expectedDevice) }
+        val directory = DeviceRegistry(store).reconcile(listOf(SavedOutputDevices.microphone(ref.localId, receiver.name)))
+        val device = checkNotNull(directory[ref])
+
+        assertEquals(expectedDevice, device.id)
+        assertEquals(listOf(device), directory.listed(DeviceRole.OUTPUT))
+        assertEquals(listOf(ActionId("mic.clipping_on"), ActionId("mic.clipping_off")),
+            DeviceAssignments.endpoints(directory.devices).getValue(device).map(ActionCapability::id))
+        assertEquals(listOf(true, false), MicrophoneAction.entries.map(MicrophoneAction::clippingEnabled))
+        assertNotEquals(ref, SavedOutputDevices.receiverRef(receiver.copy(serial = "fixture-receiver-02")))
     }
 }

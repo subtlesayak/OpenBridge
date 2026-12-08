@@ -92,7 +92,7 @@ https://github.com/square/okio
 
 ## AndroidX Media3 1.11.1
 
-Used for verified-original playback, trim thumbnails, crop and colour effects,
+Used in the legacy debug editor for playback, trim thumbnails, crop and colour effects,
 and AVC or HEVC MP4 export. The editor supports applying a selected .cube LUT
 for D-Log M to Rec.709 conversion.
 Copyright The Android Open Source Project, Apache License 2.0.
@@ -104,7 +104,7 @@ https://github.com/waywardgeek/sonic
 ## Bundled artwork and audio
 
 - OpenBridge’s built-in confirmation chime is a project-generated WAV.
-- Roboto Medium 2.137, copyright 2011 Google Inc., is packaged as
+- Roboto Medium 2.137, copyright 2011 Google Inc., is packaged in debug builds as
   `roboto_medium_numbers.ttf` by Media3 UI 1.11.1. Apache License 2.0.
   https://github.com/googlefonts/roboto-2/blob/main/LICENSE
 - Google Material Icons supplies the back, forward and close artwork.

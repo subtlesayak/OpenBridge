@@ -31,6 +31,9 @@ internal enum class WifiCameraKind(val adapter: AdapterId, val fallbackLabel: St
     INSTA360(AdapterId("insta360-wifi"), "Insta360 X4");
 
     fun ref(key: String): DeviceRef = DeviceRef(adapter, DeviceRef(adapter, key).storageKey())
+
+    fun matchesSaved(key: String, expected: DeviceRef): Boolean = ref(key) == expected ||
+        (this == INSTA360 && expected == SavedOutputDevices.legacyX4)
 }
 
 internal object WifiCameraRouting {

@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
     <application>
-        <!-- Legacy screens are kept for instrumentation until library migration is verified. -->
+        <!-- Legacy media screens for debug and migration checks. -->
         <activity android:name="com.journeyapps.barcodescanner.CaptureActivity" android:screenOrientation="portrait" tools:replace="android:screenOrientation" android:exported="false" />
         <activity android:name=".sony.SonyQrCaptureActivity" android:screenOrientation="portrait" android:exported="false" />
         <!-- Geometry changes must keep the active Sony transfer and folder picker owner alive. -->

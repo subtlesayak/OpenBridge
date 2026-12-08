@@ -2,6 +2,10 @@ package app.gripbridge.core
 
 import app.gripbridge.core.TargetDelivery.State
 import app.gripbridge.insta360.X4Preset
+import app.gripbridge.interop.ActionReceipt
+import app.gripbridge.interop.ActionStatus
+import app.gripbridge.interop.RoutinePlan
+import app.gripbridge.interop.RoutineStep
 import app.gripbridge.remote.WakeOnLanTarget
 
 internal enum class TakeMacro(val label: String, val recording: Boolean) {
@@ -31,7 +35,11 @@ internal val bankRoutineButtons = listOf(SonyKey.MOVIE, SonyKey.C1, SonyKey.AF_O
 internal fun bankRoutineKey(mode: RockerMode, key: SonyKey): String = "grip_bank_${mode.name}_routine_${key.name}"
 
 internal data class MacroStepPolicy(val timeoutSeconds: Int, val continueOnFailure: Boolean = false) {
-    init { require(timeoutSeconds in 1..30) }
+    init { require(timeoutSeconds in 1..MAX_TIMEOUT_SECONDS) }
+
+    companion object {
+        const val MAX_TIMEOUT_SECONDS = 30
+    }
 }
 
 internal enum class RoutineCondition(val label: String) {
@@ -50,6 +58,8 @@ internal enum class RoutineStepKind(val label: String) {
     TASKER("Tasker"), WAKE("Wake computer"), DESKTOP("Computer media"), PHONE_CONTROL("Phone action");
 
     companion object {
+        val slots = entries.mapTo(mutableSetOf()) { it.name }.toSet()
+
         fun parseOrder(value: String?): List<RoutineStepKind>? {
             val tokens = value?.split(',') ?: return null
             val order = tokens.map { token -> entries.firstOrNull { it.name == token } ?: return null }
@@ -133,12 +143,24 @@ internal data class TakeMacroSettings(
     val phoneControlPolicy: MacroStepPolicy = MacroStepPolicy(3),
     val shootingMode: ShootingMode? = null,
     val x4Preset: X4Preset? = null,
+    val devicePlan: List<RoutineStep> = emptyList(),
 ) {
     val usesObs get() = obsRecording || (wakeEnabled && waitForObs)
     init { require(order.size == RoutineStepKind.entries.size && order.toSet().size == order.size) }
 
-    val hasActions get() = order.any(::includes)
+    val hasActions get() = devicePlan.any { it is RoutineStep.DeviceAction } || order.any(::includes)
     val usesSelectedPhonePlayer get() = phoneAction.usesSelectedPhonePlayer
+    val deviceSteps get() = devicePlan.filterIsInstance<RoutineStep.DeviceAction>()
+
+    fun steps(): List<RoutineStep> = RoutinePlan.merge(devicePlan,
+        order.filter(::includes).map { RoutineStep.BuiltIn(it.name) })
+
+    fun withSteps(steps: List<RoutineStep>): TakeMacroSettings {
+        val ordered = steps.filterIsInstance<RoutineStep.BuiltIn>().map { RoutineStepKind.valueOf(it.slot) }
+        val iterator = ordered.iterator()
+        return copy(order = order.map { if (it in ordered) iterator.next() else it },
+            devicePlan = steps.takeIf { it.any { step -> step is RoutineStep.DeviceAction } }.orEmpty())
+    }
 
     fun includes(step: RoutineStepKind) = when (step) {
         RoutineStepKind.CAMERA -> cameraEnabled
@@ -180,13 +202,34 @@ internal class RecordingRoutineStart(private val target: Recording, private var 
 
 /** Call from the bridge owner thread, including completions. A completion never dispatches the next step. */
 internal class TakeMacroRunner(private val now: () -> Long, private val publish: (String) -> Unit) {
-    data class Step(
+    class Step private constructor(
         val title: String,
         val policy: MacroStepPolicy,
-        val cancel: () -> Unit = {},
-        val kind: RoutineStepKind? = null,
-        val send: (deadlineMs: Long, complete: (TargetDelivery) -> Unit) -> Unit,
-    )
+        val cancel: () -> Unit,
+        val kind: RoutineStepKind?,
+        val request: (deadlineMs: Long, complete: (ActionReceipt) -> Unit) -> Unit,
+    ) {
+        constructor(
+            title: String,
+            policy: MacroStepPolicy,
+            cancel: () -> Unit = {},
+            kind: RoutineStepKind? = null,
+            observesCompletion: Boolean = false,
+            send: (deadlineMs: Long, complete: (TargetDelivery) -> Unit) -> Unit,
+        ) : this(title, policy, cancel, kind, { deadline, receive ->
+            send(deadline) { receive(ActionReceipt(it, observesCompletion)) }
+        })
+
+        companion object {
+            fun withReceipt(
+                title: String,
+                policy: MacroStepPolicy,
+                cancel: () -> Unit,
+                kind: RoutineStepKind? = null,
+                request: (deadlineMs: Long, complete: (ActionReceipt) -> Unit) -> Unit,
+            ) = Step(title, policy, cancel, kind, request)
+        }
+    }
 
     data class Trigger(
         val deadlineMs: Long,
@@ -204,10 +247,11 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
         val name: String,
         val steps: List<Step>,
         var trigger: Trigger?,
-        val onFinished: (TargetDelivery) -> Unit,
+        val owner: Any?,
+        val onFinished: (ActionReceipt) -> Unit,
         val onSuccess: () -> Unit,
     ) {
-        val results = mutableListOf<Pair<Long, TargetDelivery>>()
+        val results = mutableListOf<Pair<Long, ActionReceipt>>()
         var waiting: Step? = null
         var stepStartedAt = 0L
         var deadline = 0L
@@ -223,11 +267,12 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
         name: String,
         steps: List<Step>,
         trigger: Trigger? = null,
-        onFinished: (TargetDelivery) -> Unit = {},
+        owner: Any? = null,
+        onFinished: (ActionReceipt) -> Unit = {},
         onSuccess: () -> Unit = {},
     ): Boolean {
         if (run != null || steps.isEmpty()) return false
-        val current = Run(name, steps.toList(), trigger, onFinished, onSuccess)
+        val current = Run(name, steps.toList(), trigger, owner, onFinished, onSuccess)
         run = current
         if (trigger == null) tick() else report(current, "Armed · ${trigger.description}")
         return true
@@ -268,7 +313,7 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
         report(current, "Waiting for ${step.title}")
         try {
             val index = current.results.size
-            step.send(current.deadline) { delivery ->
+            step.request(current.deadline) { delivery ->
                 if (run === current && current.waiting === step && current.results.size == index) {
                     val expired = now() >= current.deadline
                     finishStep(current, step, if (expired) timeout() else delivery, cancelPending = expired)
@@ -276,7 +321,7 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
             }
         } catch (_: RuntimeException) {
             if (run === current && current.waiting === step)
-                finishStep(current, step, TargetDelivery(State.UNKNOWN, "The target ended the request. Outcome unknown."),
+                finishStep(current, step, ActionReceipt(TargetDelivery(State.UNKNOWN, "The target ended the request. Outcome unknown.")),
                     cancelPending = true)
         }
     }
@@ -291,16 +336,16 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
         return !previouslyConfirmed && change.confirmedAt != null && time < trigger.deadlineMs
     }
 
-    private fun timeout() = TargetDelivery(State.UNKNOWN, "Timed out. Outcome unknown.")
+    private fun timeout() = ActionReceipt(TargetDelivery(State.UNKNOWN, "Timed out. Outcome unknown."))
 
-    private fun finishStep(current: Run, step: Step, delivery: TargetDelivery, cancelPending: Boolean = false) {
+    private fun finishStep(current: Run, step: Step, delivery: ActionReceipt, cancelPending: Boolean = false) {
         // A transport can report cancellation to its completion callback synchronously.
         current.waiting = null
         val durationMs = now() - current.stepStartedAt
         val cleanedUp = !cancelPending || cancelStep(step)
         val result = if (cleanedUp) delivery else cleanupFailed(delivery)
         current.results += durationMs to result
-        val unsuccessful = delivery.state != State.ACKNOWLEDGED && delivery.state != State.SENT
+        val unsuccessful = !delivery.accepted
         val hasMore = current.results.size < current.steps.size
         val stopped = hasMore && (!cleanedUp || (unsuccessful && !step.policy.continueOnFailure))
         if (stopped || !hasMore) run = null
@@ -309,15 +354,18 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
         if (stopped || !hasMore) current.onFinished(routineDelivery(current))
     }
 
-    private fun routineDelivery(current: Run): TargetDelivery {
-        val states = current.results.map { it.second.state }
+    private fun routineDelivery(current: Run): ActionReceipt {
+        val states = current.results.map { it.second.status }
         return when {
-            states.any { it == State.UNKNOWN || it == State.WAITING } ->
-                TargetDelivery(State.UNKNOWN, "A routine step could not be confirmed. See Routines.")
-            current.results.size != current.steps.size || State.FAILED in states ->
-                TargetDelivery.failed("The routine ended with failed or skipped steps. See Routines.")
-            State.SENT in states -> TargetDelivery.sent("Routine finished. Some steps report delivery only.")
-            else -> TargetDelivery(State.ACKNOWLEDGED, "All routine steps were confirmed.")
+            states.any { it == ActionStatus.UNCONFIRMED || it == ActionStatus.WAITING } ->
+                ActionReceipt(TargetDelivery(State.UNKNOWN, "A routine step could not be confirmed. See Routines."))
+            current.results.size != current.steps.size || ActionStatus.FAILED in states ->
+                ActionReceipt(TargetDelivery.failed("The routine ended with failed or skipped steps. See Routines."))
+            ActionStatus.SENT in states ->
+                ActionReceipt(TargetDelivery.sent("Routine finished. Some steps report delivery only."))
+            ActionStatus.ACKNOWLEDGED in states ->
+                ActionReceipt(TargetDelivery(State.ACKNOWLEDGED, "Routine finished. Some steps report acknowledgment only."))
+            else -> ActionReceipt(TargetDelivery(State.ACKNOWLEDGED, "All routine steps were confirmed."), observedCompletion = true)
         }
     }
 
@@ -335,8 +383,8 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
             return
         }
         val step = current.waiting?.takeIf { it.kind == RoutineStepKind.MIC } ?: return
-        finishStep(current, step,
-            TargetDelivery(State.UNKNOWN, "USB microphone connection changed. Read the receiver to verify the setting."),
+        val delivery = TargetDelivery(State.UNKNOWN, "USB microphone connection changed. Read the receiver to verify the setting.")
+        finishStep(current, step, ActionReceipt(delivery),
             cancelPending = true)
     }
 
@@ -357,20 +405,22 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
     private fun missConnection(current: Run, reason: String) {
         run = null
         report(current, "Missed · $reason", skipped = true)
-        current.onFinished(TargetDelivery.failed(reason))
+        current.onFinished(ActionReceipt(TargetDelivery.failed(reason)))
     }
 
-    fun cancel(reason: String) {
+    fun cancel(reason: String, owner: Any? = null) {
         val current = run ?: return
+        if (owner != null && current.owner !== owner) return
         run = null
         current.waiting?.let { step ->
             val durationMs = now() - current.stepStartedAt
-            val delivery = TargetDelivery(State.UNKNOWN, "Interrupted. Outcome unknown.")
+            val delivery = ActionReceipt(TargetDelivery(State.UNKNOWN, "Interrupted. Outcome unknown."))
             current.results += durationMs to if (cancelStep(step)) delivery else cleanupFailed(delivery)
         }
         report(current, if (current.trigger == null) reason else "Canceled · $reason", skipped = true)
-        current.onFinished(if (current.results.isEmpty()) TargetDelivery.failed(reason)
-            else TargetDelivery(State.UNKNOWN, "Routine interrupted. See Routines."))
+        val delivery = if (current.results.isEmpty()) TargetDelivery.failed(reason)
+            else TargetDelivery(State.UNKNOWN, "Routine interrupted. See Routines.")
+        current.onFinished(ActionReceipt(delivery))
     }
 
     fun clear() {
@@ -378,7 +428,7 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
         run = null
         current?.waiting?.let(::cancelStep)
         summary = ""
-        current?.onFinished(TargetDelivery(State.UNKNOWN, "Routine interrupted."))
+        current?.onFinished(ActionReceipt(TargetDelivery(State.UNKNOWN, "Routine interrupted.")))
     }
 
     private fun cancelStep(step: Step): Boolean = try {
@@ -388,21 +438,15 @@ internal class TakeMacroRunner(private val now: () -> Long, private val publish:
         false
     }
 
-    private fun cleanupFailed(delivery: TargetDelivery) =
-        TargetDelivery(State.UNKNOWN, "${delivery.detail} Pending request cleanup failed.")
+    private fun cleanupFailed(receipt: ActionReceipt) =
+        ActionReceipt(TargetDelivery(State.UNKNOWN, "${receipt.delivery.detail} Pending request cleanup failed."))
 
     private fun report(current: Run, status: String, skipped: Boolean = false) {
         summary = buildString {
             appendLine(current.name)
             for ((index, result) in current.results.withIndex()) {
-                val (elapsedMs, delivery) = result
-                val state = when (delivery.state) {
-                    State.ACKNOWLEDGED -> "Confirmed"
-                    State.SENT -> "Sent"
-                    State.FAILED -> "Failed"
-                    State.WAITING, State.UNKNOWN -> "Unconfirmed"
-                }
-                appendLine("${current.steps[index].title} · $state · ${delivery.detail} [${elapsedMs} ms]")
+                val (elapsedMs, receipt) = result
+                appendLine("${current.steps[index].title} · ${receipt.status.label} · ${receipt.delivery.detail} [${elapsedMs} ms]")
             }
             if (skipped) {
                 for (index in current.results.size until current.steps.size) {

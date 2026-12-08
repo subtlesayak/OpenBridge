@@ -17,7 +17,7 @@ internal class AndroidGamepadInput(
     private val manager: InputManager,
     private val button: (String, String, PadButton, Long) -> Unit,
     private val intercept: (String, PadButton) -> Boolean,
-    private val observe: (String) -> Unit,
+    private val observe: (descriptor: String, detail: String) -> Unit,
     private val disconnected: () -> Unit,
 ) : InputManager.InputDeviceListener {
     private val gate = GamepadPressGate()
@@ -30,6 +30,8 @@ internal class AndroidGamepadInput(
     fun register(handler: Handler) = manager.registerInputDeviceListener(this, handler)
 
     fun close() = manager.unregisterInputDeviceListener(this)
+
+    fun connected(descriptor: String): Boolean = connectedControls(manager).any { it.descriptor == descriptor }
 
     fun focus(value: Boolean) {
         if (focused == value) return
@@ -77,7 +79,8 @@ internal class AndroidGamepadInput(
             }
         if (key == null) {
             if (gamepadEvent && learning && focused && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
-                KeyEvent.isGamepadButton(event.keyCode)) observe("${device.name} · ${KeyEvent.keyCodeToString(event.keyCode)} · Observed")
+                KeyEvent.isGamepadButton(event.keyCode))
+                observe(device.descriptor, "${device.name} · ${KeyEvent.keyCodeToString(event.keyCode)} · Observed")
             return false
         }
         devices[event.deviceId] = device.descriptor
@@ -126,7 +129,7 @@ internal class AndroidGamepadInput(
                 if (abs(value) < 0.25f) null else "${MotionEvent.axisToString(axis)}=${(value * 4).roundToInt() / 4f}"
             }.joinToString()
             if (axes.put(event.deviceId, sample) != sample && sample.isNotEmpty())
-                observe("${device.name} · $sample · Observed")
+                observe(device.descriptor, "${device.name} · $sample · Observed")
         }
         return consumed
     }

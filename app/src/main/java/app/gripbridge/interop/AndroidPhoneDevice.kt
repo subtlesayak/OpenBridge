@@ -16,7 +16,8 @@ internal object AndroidPhoneDevice {
             val available = hasFlashlight || command !in setOf(PhoneControl.FLASHLIGHT_ON, PhoneControl.FLASHLIGHT_OFF)
             ActionCapability(id, command.label).takeIf { available }
         }
-        return DeviceRegistration(ref, "Phone controls", DeviceCapabilities(controls = buttons, actions = actions))
+        return DeviceRegistration(ref, "Phone controls",
+            DeviceCapabilities(controls = buttons, actions = actions, inputDelivery = InputDelivery.PHONE_BUTTONS))
     }
 
     fun command(action: ActionId): PhoneControl? = commands[action]

@@ -1,5 +1,7 @@
 package app.gripbridge.core
 
+import app.gripbridge.interop.ActionReceipt
+import app.gripbridge.interop.ActionStatus
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -14,7 +16,7 @@ class TakeMacroRunnerTest {
             },
             TakeMacroRunner.Step("Second", MacroStepPolicy(1)) { _, finish -> finishSecond = finish },
         )
-        assertTrue(runner.start("Two steps", steps, onFinished = { outcomes += it.state }))
+        assertTrue(runner.start("Two steps", steps, onFinished = { outcomes += it.delivery.state }))
         assertTrue(outcomes.isEmpty())
         runner.tick()
         assertTrue(outcomes.isEmpty())
@@ -32,13 +34,52 @@ class TakeMacroRunnerTest {
         val step = TakeMacroRunner.Step("Step", MacroStepPolicy(1), cancel = { canceled++ }) { _, finish ->
             completion = finish
         }
-        assertTrue(runner.start("Test", listOf(step), onFinished = { outcomes += it.state }))
+        assertTrue(runner.start("Test", listOf(step), onFinished = { outcomes += it.delivery.state }))
         assertFalse(runner.start("Feedback loop", listOf(step)))
         runner.cancel("Disconnected")
         checkNotNull(completion)(TargetDelivery.sent("late"))
         runner.tick()
         assertEquals(1, canceled)
         assertEquals(listOf(TargetDelivery.State.UNKNOWN), outcomes)
+    }
+
+    @Test fun routineCompletionRequiresEvidenceFromEveryStep() {
+        val outcomes = mutableListOf<ActionStatus>()
+        val runner = TakeMacroRunner({ 0L }) {}
+        val verified = TakeMacroRunner.Step("Recording", MacroStepPolicy(1),
+            observesCompletion = true) { _, finish ->
+            finish(TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "Camera reported recording"))
+        }
+        val acknowledged = TakeMacroRunner.Step("Photo", MacroStepPolicy(1)) { _, finish ->
+            finish(TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "Camera accepted shutter"))
+        }
+        assertTrue(runner.start("Recording and photo", listOf(verified, acknowledged), onFinished = { outcomes += it.status }))
+        runner.tick()
+        assertTrue(runner.summary.contains("Recording · Confirmed"))
+        assertTrue(runner.summary.contains("Photo · Acknowledged"))
+        val deviceStep = TakeMacroRunner.Step.withReceipt("Device action", MacroStepPolicy(1), cancel = {}) { _, finish ->
+            finish(ActionReceipt(TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "Readback matched"), observedCompletion = true))
+        }
+        assertTrue(runner.start("Recording and device", listOf(verified, deviceStep), onFinished = { outcomes += it.status }))
+        runner.tick()
+        assertEquals(listOf(ActionStatus.ACKNOWLEDGED, ActionStatus.CONFIRMED), outcomes)
+    }
+
+    @Test fun anOldAssignmentsCleanupCannotCancelANewerRoutine() {
+        val runner = TakeMacroRunner({ 0L }) {}
+        val original = Any()
+        val next = Any()
+        var cancelled = 0
+        val running = TakeMacroRunner.Step("Waiting", MacroStepPolicy(5), cancel = { cancelled++ }) { _, _ -> }
+        assertTrue(runner.start("First", listOf(running), owner = original))
+        runner.cancel("First assignment expired", owner = original)
+        assertTrue(runner.start("Next", listOf(running), owner = next))
+        runner.cancel("First assignment ended late", owner = original)
+        assertTrue(runner.executing)
+        assertEquals(1, cancelled)
+        runner.cancel("Next assignment expired", owner = next)
+        assertFalse(runner.executing)
+        assertEquals(2, cancelled)
     }
 
     @Test fun recordingTriggerIgnoresInitialStateAndRequiresAContinuousFreshCamera() {
@@ -367,7 +408,8 @@ class TakeMacroRunnerTest {
         var phone = 0
 
         fun start(continueOnFailure: Boolean = false) = runner.start(TakeMacro.START.label, listOf(
-            TakeMacroRunner.Step("Camera", MacroStepPolicy(1, continueOnFailure)) { _, finish -> camera = finish },
+            TakeMacroRunner.Step("Camera", MacroStepPolicy(1, continueOnFailure),
+                observesCompletion = true) { _, finish -> camera = finish },
             TakeMacroRunner.Step("Android media", MacroStepPolicy(1)) { _, finish ->
                 phone++
                 finish(TargetDelivery.sent("Media command sent"))
@@ -409,7 +451,7 @@ class TakeMacroRunnerTest {
         lateinit var confirm: (TargetDelivery) -> Unit
         val runner = TakeMacroRunner({ time }) {}
         val steps = listOf(
-            TakeMacroRunner.Step("Camera", MacroStepPolicy(1)) { _, finish -> confirm = finish },
+            TakeMacroRunner.Step("Camera", MacroStepPolicy(1), observesCompletion = true) { _, finish -> confirm = finish },
             TakeMacroRunner.Step("OBS", MacroStepPolicy(1)) { _, _ -> },
         )
         assertTrue(runner.start("Take", steps))
@@ -436,7 +478,7 @@ class TakeMacroRunnerTest {
                 assertEquals(1000L, deadline)
                 trial.camera = finish
             }
-            val obs = TakeMacroRunner.Step("OBS", MacroStepPolicy(1)) { _, finish ->
+            val obs = TakeMacroRunner.Step("OBS", MacroStepPolicy(1), observesCompletion = true) { _, finish ->
                 obsRuns++
                 finish(TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "Recording confirmed"))
             }

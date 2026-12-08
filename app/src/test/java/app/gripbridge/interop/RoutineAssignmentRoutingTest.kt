@@ -35,7 +35,8 @@ class RoutineAssignmentRoutingTest {
     @Test
     fun gadgetbridgeAdvertisesTheSameGesturesItNormalizes() {
         val device = DeviceId("watch-integration")
-        val control = GadgetbridgeRegistration.descriptor.capabilities.controls.single()
+        val control = checkNotNull(GadgetbridgeRegistration.saved(enabled = true, configured = true))
+            .capabilities.controls.single()
         val triggers = GadgetbridgeGesture.entries.map { GadgetbridgeRegistration.input(device, it, 5).trigger }
         assertTrue(triggers.all { it.control == control.id && it.device == device })
         assertEquals(GadgetbridgeGesture.entries.size, triggers.distinct().size)

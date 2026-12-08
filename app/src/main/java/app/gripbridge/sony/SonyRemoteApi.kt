@@ -61,7 +61,7 @@ internal object SonyRemoteApi {
         return when {
             reply?.has("error") == true -> TargetDelivery.failed("Sony rejected the command in the current camera state.")
             reply?.get("result")?.isJsonArray == true ->
-                TargetDelivery.sent("Sony accepted the command. Check the camera for the result.")
+                TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "Sony accepted the command. Check the camera for the result.")
             else -> TargetDelivery(TargetDelivery.State.UNKNOWN, "Sony returned no usable command response.")
         }
     }

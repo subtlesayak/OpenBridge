@@ -20,6 +20,10 @@ import app.gripbridge.core.PadAction
 import app.gripbridge.core.PadButton
 import app.gripbridge.core.RoutineRef
 import app.gripbridge.core.TakeMacroSettings
+import app.gripbridge.interop.Action
+import app.gripbridge.interop.ActionId
+import app.gripbridge.interop.AndroidPhoneDevice
+import app.gripbridge.interop.GadgetbridgeRegistration
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -87,6 +91,23 @@ class GadgetbridgeRefreshProbe {
                 activity.startService(Intent(serviceIntent).setAction("START").putExtra("sonyName", false))
             }
             waitFor { bridge.active && bridge.remoteActionsArmed && bridge.gadgetbridgeListening }
+            runner.runOnMainSync {
+                val directory = bridge.registeredDevices()
+                val watch = checkNotNull(directory[GadgetbridgeRegistration.ref])
+                val phone = checkNotNull(directory[AndroidPhoneDevice.ref])
+                val trigger = GadgetbridgeRegistration.input(watch.id, GadgetbridgeGesture.SINGLE, 0).trigger
+                val outputs = listOf(Action(phone.id, ActionId("phone.dnd_off")))
+                check(bridge.setDeviceAssignment(trigger, outputs))
+                bridge.setGadgetbridgeEnabled(false)
+                val paused = checkNotNull(bridge.registeredDevices()[GadgetbridgeRegistration.ref])
+                check(paused.id == watch.id && !paused.enabled && !bridge.gadgetbridgeListening)
+                check(bridge.deviceAssignment(trigger) == outputs)
+                bridge.setGadgetbridgeEnabled(true)
+                val resumed = checkNotNull(bridge.registeredDevices()[GadgetbridgeRegistration.ref])
+                check(resumed.id == watch.id && resumed.enabled && bridge.gadgetbridgeListening)
+                check(bridge.deviceAssignment(trigger) == outputs)
+                check(bridge.setDeviceAssignment(trigger, emptyList()))
+            }
             check(bridge.lastGadgetbridgeGesture == null)
             runner.runOnMainSync { check(bridge.startInputIdentification()) }
             sendFromFixture(checkNotNull(bridge.gadgetbridgeAction), 1)

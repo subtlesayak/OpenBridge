@@ -47,12 +47,18 @@ internal class SonyRemoteConnection(
     var controlsReadyAtNanos = 0L
         private set
     val active get() = observer != null
+    val requestedCameraKey get() = selection?.key
     val busy get() = command != null
     val canRefresh get() = client != null && query == null && !busy
 
     fun supports(action: SonyCapture) = action.method in methods
 
-    fun connect(credentials: SonyWifiQr) {
+    fun connect(credentials: SonyWifiQr, acceptCamera: (String) -> Boolean) {
+        val selected = Selection(SONY_CAMERA_PREFIX + credentials.ssid, credentials.cameraName ?: "Sony Wi-Fi camera")
+        if (!acceptCamera(selected.key)) {
+            setPanelMessage("Scan the saved camera’s QR code, or use Add devices for this camera.")
+            return
+        }
         val specifier = WifiNetworkSpecifier.Builder()
             .setSsid(credentials.ssid).setWpa2Passphrase(credentials.password).build()
         val request = NetworkRequest.Builder()
@@ -60,7 +66,6 @@ internal class SonyRemoteConnection(
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .setNetworkSpecifier(specifier).build()
         close()
-        val selected = Selection(SONY_CAMERA_PREFIX + credentials.ssid, credentials.cameraName ?: "Sony Wi-Fi camera")
         selection = selected
         setStatus("Requesting Sony camera Wi-Fi…")
         val callback = object : ConnectivityManager.NetworkCallback() {
@@ -116,7 +121,7 @@ internal class SonyRemoteConnection(
                 query = enqueue(boundClient, setup, TargetDelivery.State.UNKNOWN, { SonyRemoteApi.delivery(it).state }) { setupCall, state ->
                     if (query !== setupCall) return@enqueue
                     setupResult = when (state) {
-                        TargetDelivery.State.SENT -> "Shooting setup accepted"
+                        TargetDelivery.State.ACKNOWLEDGED -> "Shooting setup accepted"
                         TargetDelivery.State.FAILED -> "Shooting setup rejected"
                         else -> "Shooting setup unconfirmed"
                     }
@@ -157,10 +162,11 @@ internal class SonyRemoteConnection(
     fun capture(key: String, action: SonyCapture, gamepad: Boolean, completed: (TargetDelivery) -> Unit) =
         capture(key, action, gamepad, owner = null, timeoutMs = 8_000L, completed = completed)
 
-    fun captureRoutine(key: String, action: SonyCapture, owner: Any, deadlineMs: Long, completed: (TargetDelivery) -> Unit) {
+    fun captureOwned(key: String, action: SonyCapture, gamepad: Boolean, owner: Any, deadlineMs: Long,
+                     completed: (TargetDelivery) -> Unit) {
         val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
-        if (remainingMs <= 0) completed(TargetDelivery.failed("The Sony camera step expired before sending."))
-        else capture(key, action, gamepad = false, owner = owner,
+        if (remainingMs <= 0) completed(TargetDelivery.failed("The Sony camera action expired before sending."))
+        else capture(key, action, gamepad, owner,
             timeoutMs = remainingMs.coerceAtMost(8_000L), completed = completed)
     }
 

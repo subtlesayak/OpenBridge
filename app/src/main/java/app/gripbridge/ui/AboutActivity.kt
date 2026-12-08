@@ -112,7 +112,7 @@ class AboutActivity : OpenGripActivity() {
     private companion object {
         val credits = listOf(
             "App libraries" to listOf(
-                SourceCredit("AndroidX Media3", "Original video preview, trim thumbnails, crop, colour grading and MP4 export.",
+                SourceCredit("AndroidX Media3", "Playback and export in the legacy debug editor.",
                     "https://github.com/androidx/media", "androidx.media3:media3-transformer"),
                 SourceCredit("Nordic Android BLE Library", "DJI control connection and GATT requests.",
                     "https://github.com/nordicsemi/Android-BLE-Library", "no.nordicsemi.android:ble"),
@@ -158,7 +158,7 @@ class AboutActivity : OpenGripActivity() {
                     "https://github.com/google/j2objc", "com.google.j2objc:j2objc-annotations")
             ),
             "Bundled assets" to listOf(
-                SourceCredit("Roboto Medium", "Google’s number font, bundled with Media3’s player controls.",
+                SourceCredit("Roboto Medium", "Google’s number font in the legacy debug editor’s player controls.",
                     "https://github.com/googlefonts/roboto-2"),
                 SourceCredit("Google Material Icons", "Back, forward and close icons.",
                     "https://github.com/google/material-design-icons"),

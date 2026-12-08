@@ -9,6 +9,27 @@ import org.avmedia.gshockapi.io.IO.WatchButton
 
 class AssignmentEngineTest {
     @Test
+    fun aCapabilityLookupFailureLeavesOtherEndpointsEligible() {
+        val trigger = Trigger(DeviceId("input"), ControlId("button"), Gesture.ACTIVATE)
+        val denied = Action(DeviceId("denied"), ActionId("photo"))
+        val reachable = Action(DeviceId("player"), ActionId("pause"))
+        val delivered = mutableListOf<Action>()
+        val engine = AssignmentEngine<String> { id ->
+            if (id == denied.device) throw SecurityException("Access revoked")
+            object : ActionEndpoint<String> {
+                override val actions = setOf(reachable.id)
+                override fun execute(action: ActionId, input: InputEvent, onReceipt: (String) -> Unit) {
+                    onReceipt("sent")
+                }
+            }
+        }
+        val decisions = engine.route(InputEvent(trigger, 8), listOf(Assignment(trigger, listOf(denied, reachable))),
+            isolateDispatchFailures = true) { action, _ -> delivered += action }
+        assertEquals(listOf(AssignmentEngine.Outcome.DISPATCH_FAILED, AssignmentEngine.Outcome.DISPATCHED), decisions.map { it.outcome })
+        assertEquals(listOf(reachable), delivered)
+    }
+
+    @Test
     fun previewDoesNotExecuteAndUnavailableTargetDoesNotBlockAnotherTarget() {
         val trigger = Trigger(DeviceId("input"), ControlId("button"), Gesture.ACTIVATE)
         val input = InputEvent(trigger, 17)

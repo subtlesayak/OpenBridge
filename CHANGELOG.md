@@ -1,5 +1,13 @@
 # Changelog
 
+## Code133 device setup preview · 2026-12-08
+
+- Test controls from a saved input. The test identifies that device’s controls while assignments are paused, and Done testing returns to the device.
+- Review independent results for each destination in Settings. OpenBridge distinguishes a sent command, a device acknowledgment, and a confirmed state change.
+- Add saved device actions as routine steps with individual timeouts and failure policies. Supported USB receivers expose clipping controls. A configured OBS connection exposes recording start and stop.
+- Keep saved computers and supported Wi-Fi cameras visible while disconnected so their assignments still identify the intended output.
+- Open camera libraries and editing tools in Cameraderie. The signed OpenBridge release keeps the legacy library transfer export for migration.
+
 ## Code132 device assignments preview · 2026-12-08
 
 - Find input and output devices through a shared discovery screen. Saved devices report their controls and compatible actions in Assignments.

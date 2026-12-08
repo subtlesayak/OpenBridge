@@ -5,7 +5,7 @@ internal class AssignmentProgress<Receipt : Any>(actions: List<Action>, private 
     private val statuses = actions.associateWith<Action, Receipt?> { null }.toMutableMap()
     private var deliveredSuccess = false
 
-    data class Update<Receipt>(val results: List<Pair<Action, Receipt?>>, val firstSuccess: Boolean)
+    data class Update<Receipt>(val receipt: Receipt, val results: List<Pair<Action, Receipt?>>, val firstSuccess: Boolean)
 
     fun current(): List<Pair<Action, Receipt?>> = statuses.toList()
 
@@ -14,6 +14,6 @@ internal class AssignmentProgress<Receipt : Any>(actions: List<Action>, private 
         statuses[action] = result
         val firstSuccess = !deliveredSuccess && accepted(result)
         if (firstSuccess) deliveredSuccess = true
-        return Update(current(), firstSuccess)
+        return Update(result, current(), firstSuccess)
     }
 }

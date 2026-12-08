@@ -87,6 +87,21 @@ class DjiCameraClient(
     private var scheduledScan: Runnable? = null
     private val discovered = linkedMapOf<String,Found>()
     val cameras get() = discovered.values.toList()
+    private var openDiscovery: Discovery? = null
+    private var discoveryError: String? = null
+
+    inner class Discovery internal constructor() : AutoCloseable {
+        val cameras get() = if (openDiscovery === this) this@DjiCameraClient.cameras else emptyList()
+        val scanning get() = openDiscovery === this && this@DjiCameraClient.scanning
+        val message get() = if (openDiscovery === this) discoveryError else "Camera scan ended."
+
+        override fun close() {
+            if (openDiscovery === this) {
+                openDiscovery = null
+                stopScan()
+            }
+        }
+    }
     var link = "Disconnected"; private set
     var connected = false; private set
     var scanning = false; private set
@@ -128,7 +143,14 @@ class DjiCameraClient(
         check(!waking) { "Wait for the camera wake test to finish" }
         startScan()
     }
+    fun discover(): Discovery {
+        scan()
+        return Discovery().also { openDiscovery = it }
+    }
+
     private fun startScan(wakeAddress: String? = null) {
+        openDiscovery = null
+        discoveryError = null
         stopScan()
         check(adapter?.isEnabled == true) { "Bluetooth is off" }
         if(wakeAddress == null) discovered.clear()
@@ -143,13 +165,20 @@ class DjiCameraClient(
             val delay = scanBackoff.delayMs(now)
             if(now + delay >= expiresAt) {
                 scanning = false
+                if (wakeAddress == null) discoveryError = "Bluetooth scan is cooling down. Try again shortly."
                 log(if(wakeAddress == null) "DJI scan cooling down; retry shortly" else "Wake scan skipped during Bluetooth scan cooldown; bounded reconnect remains available")
                 changed(); return
             }
             if(delay > 0) {
                 val pending = Runnable {
                     try { begin() }
-                    catch(e: Exception) { log("Delayed DJI scan could not start: ${e.message}"); changed() }
+                    catch(e: Exception) {
+                        scanning = false
+                        scheduledScan = null
+                        if (wakeAddress == null) discoveryError = "Couldn’t start camera scan. Check Bluetooth access."
+                        log("Delayed DJI scan could not start: ${e.message}")
+                        changed()
+                    }
                 }
                 scheduledScan = pending
                 handler.postDelayed(pending,delay)
@@ -157,7 +186,13 @@ class DjiCameraClient(
             }
             scheduledScan = null
             val scanner = adapter?.bluetoothLeScanner
-            if(scanner == null) { stopScan(); log("DJI BLE scanner unavailable"); changed(); return }
+            if(scanner == null) {
+                stopScan()
+                if (wakeAddress == null) discoveryError = "Bluetooth scanner is unavailable. Check that Bluetooth is on."
+                log("DJI BLE scanner unavailable")
+                changed()
+                return
+            }
             val cb = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) { handler.post {
                     if(scan !== this || token != scanGeneration) return@post
@@ -187,7 +222,9 @@ class DjiCameraClient(
                             ScanCallback.SCAN_FAILED_SCANNING_TOO_FREQUENTLY -> "scanning too frequently"
                             else -> "error $errorCode"
                         }
-                        log("DJI scan failed ($reason); retries use scan backoff"); changed()
+                        if (wakeAddress == null) discoveryError = "Camera scan couldn’t finish. Try again shortly."
+                        log("DJI scan failed ($reason); retries use scan backoff")
+                        changed()
                     }
                 } }
             }
@@ -222,6 +259,11 @@ class DjiCameraClient(
         val found = cameras.getOrNull(index) ?: error("Scan and select a camera first")
         connectDevice(found.device,found.name,forcePair)
     }
+    fun connectDiscovered(address: String, forcePair: Boolean) {
+        val found = discovered[address] ?: error("Scan again and select the camera while it’s available.")
+        connectDevice(found.device, found.name, forcePair)
+    }
+
     fun connectSaved(preserveWake: Boolean = false) {
         val camera = savedCamera ?: error("Choose a camera once to save it")
         connectBookmark(camera, preserveWake)

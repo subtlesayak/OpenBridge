@@ -2,7 +2,6 @@ package app.gripbridge.ui
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.hardware.input.InputManager
 import android.provider.Settings
 import android.view.View
 import android.widget.LinearLayout
@@ -11,9 +10,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import app.gripbridge.BridgeService
 import app.gripbridge.core.MediaMappingAction
-import app.gripbridge.interop.Device
 import app.gripbridge.mic.MicUsbPanel
-import app.gripbridge.remote.AndroidGamepadInput
 import app.gripbridge.remote.ObsPanel
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
@@ -23,24 +20,15 @@ internal class DeviceConnectionsPanel(
     inputs: LinearLayout,
     outputs: LinearLayout,
     private val bridge: () -> BridgeService?,
-    pairedControls: () -> Unit,
     setupWatch: () -> Unit,
-    buildSonyInput: (LinearLayout) -> Unit,
-    configureController: (keyboard: Boolean) -> Unit,
     chooseComputer: () -> Unit,
     computerPairing: () -> Unit,
     choosePlayer: () -> Unit,
     startBridge: () -> Unit,
     testGadgetbridge: () -> Unit,
-    private val showHidControls: (Device) -> Unit,
 ) {
     private val watchCard = ui.card(inputs, "Casio watch")
     private val watchStatus = ui.statusRow(watchCard, "Watch listener")
-    init { buildSonyInput(inputs) }
-    private val gamepadCard = ui.card(inputs, "Gamepads and keyboards")
-    private val savedHidRows = ui.column()
-    private var previousHid = emptyList<Device>()
-    private val gamepadStatus = ui.text("No gamepads or keyboards connected", secondary = true)
     private val gadgetbridge = GadgetbridgePanel(activity, ui, bridge, startBridge, testGadgetbridge)
     private val gadgetbridgeCard = ui.card(inputs, "Gadgetbridge watch")
     private val gadgetbridgeStatus = ui.text("", secondary = true)
@@ -60,26 +48,17 @@ internal class DeviceConnectionsPanel(
     private val obsStatus = ui.statusRow(obsCard, "WebSocket endpoint")
     private val obs = ObsPanel(activity, ui, obsCard, bridge)
     private val microphone = MicUsbPanel(activity, ui, outputs, bridge)
+    val watchSetupView get() = watchCard.parent as View
+    val gadgetbridgeSetupView get() = gadgetbridgeCard.parent as View
     val computerSetupView get() = desktopCard.parent as View
     val phoneAudioSetupView get() = phoneCard.parent as View
     val obsSetupView get() = obsCard.parent as View
     val microphoneSetupView get() = microphone.setupView
 
     init {
-        (watchCard.parent as View).visibility = View.GONE
-        (gamepadCard.parent as View).visibility = View.GONE
-        (gadgetbridgeCard.parent as View).visibility = View.GONE
-        (desktopCard.parent as View).visibility = View.GONE
-        (obsCard.parent as View).visibility = View.GONE
         ui.add(watchCard, ui.action("Manage Casio watch", onClick = setupWatch), 8)
-        ui.add(gamepadCard, gamepadStatus)
-        ui.add(gamepadCard, savedHidRows)
-        ui.add(gamepadCard, ui.action("Assign gamepad buttons") { configureController(false) }, 8)
-        ui.add(gamepadCard, ui.action("Assign keyboard keys") { configureController(true) }, 8)
-        ui.add(gamepadCard, ui.action("Bluetooth settings") { openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) }, 8)
         ui.add(gadgetbridgeCard, gadgetbridgeStatus)
         ui.add(gadgetbridgeCard, ui.action("Manage Gadgetbridge watch", onClick = gadgetbridge::configure), 8)
-        ui.add(inputs, ui.action("Controls in use", onClick = pairedControls), 8)
 
         ui.row(phoneCard, ui.action("Choose player", onClick = choosePlayer),
             ui.action("Phone audio devices", onClick = ::configurePhoneAudio))
@@ -112,37 +91,11 @@ internal class DeviceConnectionsPanel(
         controls.chunked(2).forEach { (first, second) -> ui.row(card, first, second) }
     }
 
-    fun render(
-        service: BridgeService,
-        refreshInputs: Boolean,
-        showComputer: Boolean,
-        showObs: Boolean,
-        showMic: Boolean,
-        showWatch: Boolean,
-        savedHid: List<Device>,
-    ) {
-        if (refreshInputs) {
-            (watchCard.parent as View).visibility = if (showWatch) View.VISIBLE else View.GONE
-            watchStatus.update(service.casioListenerState)
-            (gadgetbridgeCard.parent as View).visibility = if (service.gadgetbridgeEnabled) View.VISIBLE else View.GONE
-            gadgetbridgeStatus.update(gadgetbridge.setupStatus(service))
-            val names = AndroidGamepadInput.connectedControls(activity.getSystemService(InputManager::class.java))
-                .map { it.name }.distinct()
-            (gamepadCard.parent as View).visibility = if (names.isEmpty() && savedHid.isEmpty()) View.GONE else View.VISIBLE
-            gamepadStatus.update(if (names.isEmpty()) "No controller connected" else names.joinToString("\n") +
-                if (service.active) "\nReady while OpenBridge is in focus." else "\nBridge off")
-            if (savedHid != previousHid) {
-                previousHid = savedHid
-                savedHidRows.removeAllViews()
-                for (device in savedHid) {
-                    ui.add(savedHidRows, ui.action(device.label) { showHidControls(device) }, 4)
-                }
-            }
-        }
+    fun render(service: BridgeService, showMicrophone: Boolean) {
+        watchStatus.update(service.casioListenerState)
+        gadgetbridgeStatus.update(gadgetbridge.setupStatus(service))
         playerStatus.update(service.mediaTarget?.let(service::mediaTargetLabel) ?: "No player selected")
         mediaAccess.visibility = if (service.mediaAccessGranted) View.GONE else View.VISIBLE
-        computerSetupView.visibility =
-            if (showComputer || service.desktopAddress != null || service.desktopConnected || service.desktopConnecting) View.VISIBLE else View.GONE
         computerStatus.update(when {
             service.desktopNeedsAssignment -> "Reassign computer"
             service.desktopAddress == null -> "No computer selected"
@@ -157,14 +110,13 @@ internal class DeviceConnectionsPanel(
         desktopLink.isEnabled = service.active && service.desktopAddress != null
         desktopLink.visibility = if (desktopLink.isEnabled) View.VISIBLE else View.GONE
         computerMediaControls.visibility = if (service.desktopConnected) View.VISIBLE else View.GONE
-        obsSetupView.visibility = if (showObs || service.obsAddress != null) View.VISIBLE else View.GONE
         obsStatus.update(when {
             service.obsAddress == null -> "No connection configured"
             service.obsPermissionRequired -> "Local network access needed"
             else -> "Configured · connects on request"
         })
         obs.render(service)
-        microphone.showSetup(showMic)
+        microphone.showSetup(showMicrophone)
     }
 
     fun configureGadgetbridge() = gadgetbridge.configure()

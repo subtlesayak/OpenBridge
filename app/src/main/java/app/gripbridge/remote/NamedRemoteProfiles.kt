@@ -45,7 +45,7 @@ internal class NamedRemoteProfiles(
     private var currentSettings = settingsFor(active)
     val settings get() = currentSettings
 
-    fun savedComputers(): Map<String, String> = buildMap {
+    fun computerSelections(): Map<String, String> = buildMap {
         for (profile in profiles.filterNot { it == active } + active) {
             val settings = settingsFor(profile)
             val address = settings.getString("desktop_target", null) ?: continue

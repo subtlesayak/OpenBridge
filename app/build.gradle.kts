@@ -9,7 +9,7 @@ android {
         applicationId = "app.gripbridge"
         minSdk = 31
         targetSdk = 37
-        versionCode = 132
+        versionCode = 133
         versionName = "0.9.0-dev"
         testInstrumentationRunner = "app.gripbridge.NativeChecks"
     }
@@ -29,19 +29,25 @@ android {
 dependencies {
     implementation(project(":camera-dji-ble"))
     constraints {
-        implementation("com.google.guava:guava:33.7.2-android") {
+        debugImplementation("com.google.guava:guava:33.7.2-android") {
             because("Fixes CVE-2026-102554 in the runtime Guava dependency")
+        }
+        implementation("androidx.concurrent:concurrent-futures:1.2.0") {
+            because("Preserves the verified AndroidX version selected before Media3 became debug-only")
+        }
+        implementation("org.jspecify:jspecify:1.0.1") {
+            because("Preserves the verified annotation version selected before Media3 became debug-only")
         }
         implementation("com.google.errorprone:error_prone_annotations:2.50.0") {
             because("Keeps the Gson compile classpath aligned with the existing runtime version")
         }
     }
     val media3Version = "1.11.1"
-    implementation("androidx.media3:media3-exoplayer:$media3Version")
-    implementation("androidx.media3:media3-inspector-frame:$media3Version")
-    implementation("androidx.media3:media3-effect:$media3Version")
-    implementation("androidx.media3:media3-transformer:$media3Version")
-    implementation("androidx.media3:media3-ui:$media3Version")
+    debugImplementation("androidx.media3:media3-exoplayer:$media3Version")
+    debugImplementation("androidx.media3:media3-inspector-frame:$media3Version")
+    debugImplementation("androidx.media3:media3-effect:$media3Version")
+    debugImplementation("androidx.media3:media3-transformer:$media3Version")
+    debugImplementation("androidx.media3:media3-ui:$media3Version")
     implementation("com.github.izivkov:GShockAPI:1.8.5") {
         // The 1.8.5 AAR uses Nordic's Java GATT manager and contains no Compose UI.
         exclude(group = "androidx.compose.material3", module = "material3")

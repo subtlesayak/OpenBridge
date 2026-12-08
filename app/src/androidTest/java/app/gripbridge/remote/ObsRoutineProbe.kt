@@ -21,6 +21,12 @@ import app.gripbridge.core.RemoteProfile
 import app.gripbridge.core.RoutineOrder
 import app.gripbridge.core.TakeMacro
 import app.gripbridge.core.TakeMacroSettings
+import app.gripbridge.interop.Action
+import app.gripbridge.interop.ActionStatus
+import app.gripbridge.interop.AndroidPhoneDevice
+import app.gripbridge.interop.DeviceAssignments
+import app.gripbridge.interop.ObsRecordingAction
+import app.gripbridge.interop.SavedOutputDevices
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -120,6 +126,31 @@ class ObsRoutineProbe {
             await {
                 bridge.takeMacroFeedback.contains("OBS · Unconfirmed") &&
                     bridge.takeMacroFeedback.contains("Android media · Sent")
+            }
+            check(played.poll(350, TimeUnit.MILLISECONDS) == null)
+
+            runner.runOnMainSync {
+                val devices = bridge.registeredDevices()
+                val phone = checkNotNull(devices[AndroidPhoneDevice.ref])
+                val obs = checkNotNull(devices[SavedOutputDevices.obsRef(endpoint)])
+                val trigger = DeviceAssignments.triggers(phone).single { it.first.id.value == PadButton.PHONE_1.name }.second
+                val start = ObsRecordingAction.START.capability
+                check(bridge.setShareRoutinesAcrossRemotes(false))
+                check(start !in bridge.availableDeviceActions(trigger)[obs].orEmpty())
+                check(bridge.setGamepadAction(PadButton.SOUTH, PadAction.UNASSIGNED))
+                check(start in bridge.availableDeviceActions(trigger)[obs].orEmpty())
+                check(bridge.setDeviceAssignment(trigger, listOf(Action(obs.id, start.id))))
+                check(bridge.startInputIdentification())
+                bridge.pressPhoneButton(PadButton.PHONE_1)
+                check(bridge.inputIdentificationFeedback.contains(PadButton.PHONE_1.label))
+                check(bridge.recentAssignments().isEmpty())
+                bridge.stopInputIdentification()
+            }
+            SystemClock.sleep(25)
+            runner.runOnMainSync { bridge.pressPhoneButton(PadButton.PHONE_1) }
+            await {
+                val result = bridge.latestAssignment?.outputs?.singleOrNull()
+                result?.receipt?.status == ActionStatus.CONFIRMED && result.label == "Start recording · OBS Studio"
             }
             check(played.poll(350, TimeUnit.MILLISECONDS) == null)
         } finally {

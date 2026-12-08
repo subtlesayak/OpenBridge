@@ -10,4 +10,12 @@
     <string name="bridge_setup">Set up bridge</string>
     <string name="bridge_setup_hint">Enable Bluetooth and allow Nearby devices access in OpenBridge.</string>
     <string name="bridge_gallery_active">Camera gallery active</string>
+    <string name="input_test_title">Test a button</string>
+    <string name="input_test_device_title">Test %1$s</string>
+    <string name="input_test_general_hint">Start listening, then press a button to see what OpenBridge receives. Mapped actions stay paused while listening.</string>
+    <string name="input_test_device_hint">Press a control on this device. Mapped actions stay paused while listening.</string>
+    <string name="input_test_start_bridge">Start the bridge to receive controls from this device.</string>
+    <string name="input_test_reconnect">Open the input in Devices to reconnect or turn it on.</string>
+    <string name="input_test_done">Done testing</string>
+    <string name="input_test_assignment_saved">Assignment saved. Tap Done testing to use it.</string>
 </resources>

@@ -42,10 +42,16 @@ internal class AssignmentEngine<Receipt>(private val endpoint: (DeviceId) -> Act
         .flatMap { it.actions.asSequence() }
         .distinct()
         .map { action ->
-            val target = endpoint(action.device)
+            val target = try {
+                endpoint(action.device)?.also {
+                    if (action.id !in it.actions) return@map Decision(action, Outcome.UNSUPPORTED)
+                }
+            } catch (error: RuntimeException) {
+                if (!isolateDispatchFailures) throw error
+                return@map Decision(action, Outcome.DISPATCH_FAILED)
+            }
             val outcome = when {
                 target == null -> Outcome.UNAVAILABLE
-                action.id !in target.actions -> Outcome.UNSUPPORTED
                 preview -> Outcome.PREVIEW
                 else -> dispatch(target, action, input, isolateDispatchFailures, onReceipt)
             }

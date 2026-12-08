@@ -11,9 +11,9 @@ internal object RoutineAssignmentRouting {
     private val executor = DeviceId("software:routines")
 
     fun registration(routines: List<Pair<String, String>>): DeviceRegistration =
-        DeviceRegistration(ref, "Saved routines", DeviceCapabilities(
-            actions = routines.map { (id, name) -> ActionCapability(actionId(id), name) },
-        ))
+        DeviceRegistration(ref, "Saved routines",
+            DeviceCapabilities(actions = routines.map { (id, name) -> ActionCapability(actionId(id), name) }),
+            listed = false)
 
     fun actionId(routine: String) = ActionId("routine.$routine")
 

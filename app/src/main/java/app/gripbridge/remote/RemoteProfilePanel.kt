@@ -20,12 +20,14 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import app.gripbridge.BridgeService
+import app.gripbridge.R
 import app.gripbridge.interop.ControllerAssignmentSlot
 import app.gripbridge.interop.ControlId
 import app.gripbridge.interop.DeviceId
 import app.gripbridge.interop.AndroidHidRegistrations
 import app.gripbridge.interop.AndroidPhoneDevice
 import app.gripbridge.interop.Device
+import app.gripbridge.interop.DeviceAssignments
 import app.gripbridge.interop.DeviceDirectory
 import app.gripbridge.interop.GadgetbridgeRegistration
 import app.gripbridge.interop.LegacyDeviceRegistrations
@@ -77,7 +79,7 @@ internal class RemoteProfilePanel(
     parent: LinearLayout,
     private val preferences: SharedPreferences,
     private val showProfileFiles: () -> Unit,
-    testControls: () -> Unit,
+    testControls: (Device) -> Unit,
     private val connectedService: () -> BridgeService?
 ) {
     private enum class Input(val label: String) {
@@ -307,9 +309,10 @@ internal class RemoteProfilePanel(
     private val phoneButtons = PadButton.phoneButtons.associateWith { button ->
         ui.action(button.label) {
             val service = connectedService() ?: return@action
-            val control = IdentifiedControl.Controller(button)
             if (service.gamepadAction(button) == PadAction.UNASSIGNED && service.phoneButtonAssignment(button).isEmpty()) {
-                assignIdentifiedControl(control)
+                val phone = service.registeredDevices()[AndroidPhoneDevice.ref] ?: return@action
+                val trigger = LegacyInputEvents.activation(phone.id, ControlId(button.name), 0).trigger
+                deviceAssignments.chooseAction(phone, trigger, button.label)
             } else {
                 service.pressPhoneButton(button)
             }
@@ -565,7 +568,6 @@ internal class RemoteProfilePanel(
 
     private fun showDeviceOptions(service: BridgeService, device: Device, parent: LinearLayout) {
         if (device.adapter != AndroidHidRegistrations.adapter) return
-        ui.add(parent, ui.text("Android delivers these controls while OpenBridge is in focus.", secondary = true))
         ui.add(parent, controllerPauseSwitch(service), 8)
     }
 
@@ -582,23 +584,10 @@ internal class RemoteProfilePanel(
         deviceAssignments.showDevice(device, forget)
 
     private fun registeredControl(service: BridgeService, control: IdentifiedControl): Pair<Device, Trigger>? {
-        val directory = service.registeredDevices()
-        val device = when (control) {
-            is IdentifiedControl.Controller ->
-                if (control.button.onScreen) directory[AndroidPhoneDevice.ref] else control.device?.let(directory::find)
-            is IdentifiedControl.Grip -> directory.devices.firstOrNull { it.adapter == LegacyDeviceRegistrations.gripAdapter }
-            is IdentifiedControl.Gadgetbridge -> directory[GadgetbridgeRegistration.ref]
-            is IdentifiedControl.Watch -> directory.devices.firstOrNull { it.adapter == LegacyDeviceRegistrations.watchAdapter }
-        } ?: return null
-        val event = when (control) {
-            is IdentifiedControl.Controller -> LegacyInputEvents.activation(device.id, ControlId(control.button.name), 0)
-            is IdentifiedControl.Grip -> LegacyInputEvents.gripInput(device.id, control.key, 0)
-            is IdentifiedControl.Gadgetbridge -> GadgetbridgeRegistration.input(device.id, control.gesture, 0)
-            IdentifiedControl.Watch.SHORT_PRESS -> LegacyInputEvents.watchInput(device.id, WatchButton.LOWER_RIGHT, 0)
-            IdentifiedControl.Watch.CNCT -> LegacyInputEvents.watchInput(device.id, WatchButton.LOWER_LEFT, 0)
-            IdentifiedControl.Watch.FIND -> LegacyInputEvents.watchInput(device.id, WatchButton.FIND_PHONE, 0)
-        }
-        return device to event.trigger
+        val trigger = service.identifiedTrigger?.takeIf { service.identifiedControl == control } ?: return null
+        val device = service.registeredDevices().find(trigger.device) ?: return null
+        if (!device.enabled || DeviceAssignments.control(device, trigger) == null) return null
+        return device to trigger
     }
 
     private fun toProfileControl(device: Device, trigger: Trigger): IdentifiedControl? = when (device.adapter) {
@@ -632,9 +621,12 @@ internal class RemoteProfilePanel(
 
     fun assignIdentifiedControl(control: IdentifiedControl) {
         val service = connectedService() ?: return
+        if (service.identifiedControl != control) return
         val registered = registeredControl(service, control)
         if (registered != null && service.supportsDeviceAssignments(registered.first)) {
             deviceAssignments.chooseAction(registered.first, registered.second, control.label)
+        } else if (service.identifiedTrigger != null) {
+            Toast.makeText(activity, activity.getString(R.string.input_test_reconnect), Toast.LENGTH_LONG).show()
         } else {
             editProfileAssignment(service, control)
         }
@@ -664,10 +656,12 @@ internal class RemoteProfilePanel(
 
     fun identifiedAssignment(control: IdentifiedControl): String {
         val service = connectedService() ?: return ""
+        if (service.identifiedControl != control) return ""
         val registered = registeredControl(service, control)
         if (registered != null && service.deviceAssignment(registered.second).isNotEmpty()) {
             return deviceAssignments.summary(service, registered.first, registered.second)
         }
+        if (registered == null && service.identifiedTrigger != null) return activity.getString(R.string.input_test_reconnect)
         return profileAssignment(service, control)
     }
 
@@ -776,7 +770,7 @@ internal class RemoteProfilePanel(
         clear: String? = null, select: (RoutineRef?) -> Unit) {
         showSharedActionPicker(activity, service, slot, current, clear, create = {
             val routine = RoutineRef(UUID.randomUUID().toString())
-            RoutineEditor(activity, ui, service, routine, ::editRoutineOrder, phoneActionOnly = true,
+            RoutineEditor(activity, ui, service, routine, phoneActionOnly = true,
                 onSaved = { select(routine) }) { render(service) }.show()
         }, select = select)
     }
@@ -1257,9 +1251,12 @@ internal class RemoteProfilePanel(
         } else {
             val choices = computers.map { PairedDeviceChoice(it.address, it.name) }
             dialog.setPairedDeviceChoices(activity, ui, choices, service.desktopAddress) { choice ->
-                service.selectDesktopComputer(choice.address)
-                render(service)
-                onSelected()
+                if (service.selectDesktopComputer(choice.address)) {
+                    render(service)
+                    onSelected()
+                } else {
+                    Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -1604,46 +1601,7 @@ internal class RemoteProfilePanel(
     }
 
     private fun editTakeMacro(service: BridgeService, take: RoutineRef) {
-        RoutineEditor(activity, ui, service, take, ::editRoutineOrder) { render(service) }.show()
-    }
-
-    private fun editRoutineOrder(initial: List<RoutineStepKind>, save: (List<RoutineStepKind>) -> Unit) {
-        val steps = initial.toMutableList()
-        val adapter = ArrayAdapter(activity, android.R.layout.simple_list_item_single_choice,
-            steps.map { it.label }.toMutableList())
-        var selected = 0
-        val dialog = MaterialAlertDialogBuilder(activity).setTitle("Action order")
-            .setSingleChoiceItems(adapter, selected, null)
-            .setNegativeButton("Move earlier", null)
-            .setNeutralButton("Move later", null)
-            .setPositiveButton("Done") { _, _ -> save(steps.toList()) }
-            .create()
-        dialog.show()
-        val earlier = dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE)
-        val later = dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL)
-        fun updateMoves() {
-            earlier.isEnabled = selected > 0
-            later.isEnabled = selected < steps.lastIndex
-        }
-        dialog.listView?.setOnItemClickListener { _, _, index, _ ->
-            selected = index
-            updateMoves()
-        }
-        fun move(offset: Int) {
-            val next = selected + offset
-            if (next !in steps.indices) return
-            val step = steps.removeAt(selected)
-            steps.add(next, step)
-            selected = next
-            adapter.clear()
-            adapter.addAll(steps.map { it.label })
-            dialog.listView?.setItemChecked(selected, true)
-            dialog.listView?.setSelection(selected)
-            updateMoves()
-        }
-        earlier.setOnClickListener { move(-1) }
-        later.setOnClickListener { move(1) }
-        updateMoves()
+        RoutineEditor(activity, ui, service, take) { render(service) }.show()
     }
 
     private enum class ProfileEdit(val title: String, val confirm: String) {

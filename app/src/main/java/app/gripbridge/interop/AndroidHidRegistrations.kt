@@ -37,7 +37,8 @@ internal class AndroidHidRegistrations(private val preferences: SharedPreference
                 val controls = PadButton.entries.filter { it.name in buttons }.map { button ->
                     Control(ControlId(button.name), button.label, setOf(Gesture.ACTIVATE))
                 }
-                DeviceRegistration(ref(descriptor), label, DeviceCapabilities(controls = controls))
+                DeviceRegistration(ref(descriptor), label,
+                    DeviceCapabilities(controls = controls, inputDelivery = InputDelivery.APP_IN_FOCUS))
             }
             previous = values
         }

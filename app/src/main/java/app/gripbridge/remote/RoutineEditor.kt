@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import android.text.InputType
 import android.view.View
+import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -29,7 +30,12 @@ import app.gripbridge.core.taskerTaskName
 import app.gripbridge.insta360.Insta360Camera
 import app.gripbridge.insta360.X4Preset
 import app.gripbridge.insta360.X4PresetChoices
+import app.gripbridge.interop.Action
+import app.gripbridge.interop.DeviceAssignments
+import app.gripbridge.interop.RoutinePlan
+import app.gripbridge.interop.RoutineStep
 import app.gripbridge.ui.UiKit
+import app.gripbridge.ui.chooseDeviceAction
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.gson.JsonElement
@@ -39,7 +45,6 @@ internal class RoutineEditor(
     private val ui: UiKit,
     private val service: BridgeService,
     private val routine: RoutineRef,
-    private val editOrder: (List<RoutineStepKind>, (List<RoutineStepKind>) -> Unit) -> Unit,
     phoneActionOnly: Boolean = false,
     private val onSaved: (() -> Unit)? = null,
     private val onChanged: () -> Unit,
@@ -70,22 +75,38 @@ internal class RoutineEditor(
         fun renderSteps() {
             showResult("")
             steps.removeAllViews()
-            val active = draft.order.filter(draft::includes)
+            val active = draft.steps()
+            val directory = service.registeredDevices()
             if (active.isEmpty()) ui.add(steps, ui.text("No steps yet.", secondary = true))
-            for (step in active) {
-                ui.add(steps, ui.action(stepSummary(step)) { editStep(step, ::renderSteps) }, 8)
+            for ((index, step) in active.withIndex()) {
+                val label = when (step) {
+                    is RoutineStep.BuiltIn -> stepSummary(RoutineStepKind.valueOf(step.slot))
+                    is RoutineStep.DeviceAction -> DeviceAssignments.actionLabel(directory, step.action)
+                }
+                ui.add(steps, ui.action(label) {
+                    when (step) {
+                        is RoutineStep.BuiltIn -> editStep(RoutineStepKind.valueOf(step.slot), ::renderSteps)
+                        is RoutineStep.DeviceAction -> editDeviceStep(index, step.action, ::renderSteps)
+                    }
+                }, 8)
             }
             val available = draft.order.filter { it != TASKER && !draft.includes(it) }
-            if (available.isNotEmpty()) ui.add(steps, ui.action("Add step", primary = true) {
+            val canAddOutput = draft.deviceSteps.size < RoutinePlan.MAX_DEVICE_STEPS &&
+                service.availableRoutineDeviceActions(routine).isNotEmpty()
+            if (available.isNotEmpty() || canAddOutput) ui.add(steps, ui.action("Add step", primary = true) {
+                val labels = if (canAddOutput) listOf("Device action") + available.map { it.label } else available.map { it.label }
                 MaterialAlertDialogBuilder(activity).setTitle("Add step")
-                    .setItems(available.map { it.label }.toTypedArray()) { _, index ->
-                        editStep(available[index], ::renderSteps)
+                    .setItems(labels.toTypedArray()) { _, index ->
+                        if (canAddOutput && index == 0) {
+                            chooseDeviceAction(activity, service.availableRoutineDeviceActions(routine)) {
+                                editDeviceStep(null, it, ::renderSteps)
+                            }
+                        } else editStep(available[if (canAddOutput) index - 1 else index], ::renderSteps)
                     }.setNegativeButton("Cancel", null).show()
             }, 8)
             if (active.size > 1) ui.add(steps, ui.action("Reorder steps") {
-                editOrder(active) { reordered ->
-                    val remaining = reordered.iterator()
-                    draft = draft.copy(order = draft.order.map { if (draft.includes(it)) remaining.next() else it })
+                reorderSteps(active) { reordered ->
+                    draft = draft.withSteps(reordered)
                     renderSteps()
                 }
             }, 8)
@@ -143,6 +164,84 @@ internal class RoutineEditor(
 
     private fun stepSummary(step: RoutineStepKind) = service.routineStepPreview(draft, step)
 
+    private fun reorderSteps(initial: List<RoutineStep>, save: (List<RoutineStep>) -> Unit) {
+        val steps = initial.toMutableList()
+        val targets = service.registeredDevices()
+        fun label(step: RoutineStep) = when (step) {
+            is RoutineStep.BuiltIn -> RoutineStepKind.valueOf(step.slot).label
+            is RoutineStep.DeviceAction -> DeviceAssignments.actionLabel(targets, step.action)
+        }
+        val adapter = ArrayAdapter(activity, android.R.layout.simple_list_item_single_choice, steps.map(::label).toMutableList())
+        var selected = 0
+        val dialog = MaterialAlertDialogBuilder(activity).setTitle("Action order")
+            .setSingleChoiceItems(adapter, selected, null)
+            .setNegativeButton("Move earlier", null).setNeutralButton("Move later", null)
+            .setPositiveButton("Done") { _, _ -> save(steps.toList()) }
+            .show()
+        val earlier = dialog.getButton(DialogInterface.BUTTON_NEGATIVE)
+        val later = dialog.getButton(DialogInterface.BUTTON_NEUTRAL)
+        fun updateMoves() {
+            earlier.isEnabled = selected > 0
+            later.isEnabled = selected < steps.lastIndex
+        }
+        dialog.listView?.setOnItemClickListener { _, _, index, _ ->
+            selected = index
+            updateMoves()
+        }
+        fun move(offset: Int) {
+            val next = selected + offset
+            if (next !in steps.indices) return
+            val step = steps.removeAt(selected)
+            steps.add(next, step)
+            selected = next
+            adapter.clear()
+            adapter.addAll(steps.map(::label))
+            dialog.listView?.setItemChecked(selected, true)
+            dialog.listView?.setSelection(selected)
+            updateMoves()
+        }
+        earlier.setOnClickListener { move(-1) }
+        later.setOnClickListener { move(1) }
+        updateMoves()
+    }
+
+    private fun editDeviceStep(index: Int?, initial: Action?, onApply: () -> Unit) {
+        val steps = draft.steps().toMutableList()
+        val existing = index?.let { steps[it] as RoutineStep.DeviceAction }
+        var action = initial
+        val form = form()
+        val change = ui.action(DeviceAssignments.actionLabel(service.registeredDevices(), action)) { }
+        change.setOnClickListener {
+            chooseDeviceAction(activity, service.availableRoutineDeviceActions(routine)) { selected ->
+                action = selected
+                change.text = DeviceAssignments.actionLabel(service.registeredDevices(), selected)
+            }
+        }
+        ui.add(form.body, change, 8)
+        val policy = form.policy(existing?.policy ?: MacroStepPolicy(7))
+        val dialog = MaterialAlertDialogBuilder(activity).setTitle("Device action").setView(form.scroll())
+            .setNegativeButton("Cancel", null).setPositiveButton("Apply", null)
+            .apply {
+                if (index != null) setNeutralButton("Remove step") { _, _ ->
+                    steps.removeAt(index)
+                    draft = draft.withSteps(steps)
+                    onApply()
+                }
+            }.show()
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val selected = action
+            if (selected == null) {
+                change.performClick()
+                return@setOnClickListener
+            }
+            val step = RoutineStep.DeviceAction(selected, policy() ?: return@setOnClickListener)
+            if (index == null) steps.add(step) else steps[index] = step
+            draft = draft.withSteps(steps)
+            dialog.dismiss()
+            onApply()
+        }
+    }
+
     private fun recordingLabel(start: Boolean) = if (start) "Start recording" else "Stop recording"
 
     private enum class CameraAction(val label: String, val recording: Boolean?, val mode: ShootingMode? = null) {
@@ -174,6 +273,7 @@ internal class RoutineEditor(
     }
 
     private fun editStep(step: RoutineStepKind, onApply: () -> Unit) {
+        val steps = draft.steps()
         val existing = draft.includes(step)
         val form = form()
         val policy = when (step) {
@@ -188,8 +288,7 @@ internal class RoutineEditor(
             PHONE_CONTROL -> draft.phoneControlPolicy
         }
         val configure = stepForm(step, form)
-        val timeout = form.field("Timeout (seconds)", policy.timeoutSeconds.toString(), InputType.TYPE_CLASS_NUMBER)
-        val keepGoing = form.toggle("Continue if this step fails or times out", policy.continueOnFailure)
+        val readPolicy = form.policy(policy)
         val dialog = MaterialAlertDialogBuilder(activity).setTitle(step.label).setView(form.scroll())
             .setNegativeButton("Cancel", null).setPositiveButton("Apply", null)
             .apply {
@@ -207,19 +306,13 @@ internal class RoutineEditor(
                         WAKE -> draft.copy(wakeEnabled = false,
                             obsNeedsAssignment = draft.obsNeedsAssignment && draft.obsRecording)
                         PHONE_CONTROL -> draft.copy(phoneControl = null, shortcutApp = null)
-                    }
+                    }.withSteps(steps - RoutineStep.BuiltIn(step.name))
                     onApply()
                 }
             }.show()
         dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-            val seconds = timeout.text.toString().toIntOrNull()?.takeIf { it in 1..30 }
-            if (seconds == null) {
-                timeout.error = "Enter 1 to 30 seconds."
-                timeout.requestFocus()
-                return@setOnClickListener
-            }
-            val updated = configure(MacroStepPolicy(seconds, keepGoing())) ?: return@setOnClickListener
-            draft = if (existing) updated else updated.copy(order = updated.order - step + step)
+            val updated = configure(readPolicy() ?: return@setOnClickListener) ?: return@setOnClickListener
+            draft = if (existing) updated else updated.withSteps(steps + RoutineStep.BuiltIn(step.name))
             dialog.dismiss()
             onApply()
         }
@@ -443,6 +536,19 @@ internal class RoutineEditor(
         fun scroll() = ScrollView(activity).apply { addView(body) }
 
         fun hint(message: String) = ui.add(body, ui.text(message, secondary = true), 8)
+
+        fun policy(current: MacroStepPolicy): () -> MacroStepPolicy? {
+            val timeout = field("Timeout (seconds)", current.timeoutSeconds.toString(), InputType.TYPE_CLASS_NUMBER)
+            val keepGoing = toggle("Continue if this step fails or times out", current.continueOnFailure)
+            return {
+                val seconds = timeout.text.toString().toIntOrNull()?.takeIf { it in 1..MacroStepPolicy.MAX_TIMEOUT_SECONDS }
+                if (seconds == null) {
+                    timeout.error = "Enter 1 to ${MacroStepPolicy.MAX_TIMEOUT_SECONDS} seconds."
+                    timeout.requestFocus()
+                    null
+                } else MacroStepPolicy(seconds, keepGoing())
+            }
+        }
 
         fun assignConfiguredObs(): () -> Boolean {
             if (!draft.obsNeedsAssignment) return { true }

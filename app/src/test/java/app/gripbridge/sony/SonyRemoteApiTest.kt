@@ -59,7 +59,8 @@ class SonyRemoteApiTest {
                 .build()
 
             val delivery = OkHttpClient().newCall(request).execute().use(SonyRemoteApi::delivery)
-            assertEquals(TargetDelivery.sent("Sony accepted the command. Check the camera for the result."), delivery)
+            assertEquals(TargetDelivery.State.ACKNOWLEDGED, delivery.state)
+            assertEquals("Sony accepted the command. Check the camera for the result.", delivery.detail)
             assertEquals(1, server.requestCount)
             val received = server.takeRequest()
             assertEquals("POST", received.method)

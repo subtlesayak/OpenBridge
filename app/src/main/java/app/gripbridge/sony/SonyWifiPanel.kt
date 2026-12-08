@@ -17,6 +17,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 internal class SonyWifiPanel(
     private val activity: AppCompatActivity,
     private val service: () -> BridgeService?,
+    private val acceptCamera: (String) -> Boolean,
 ) {
     private lateinit var status: TextView
     private lateinit var diagnostics: TextView
@@ -60,9 +61,7 @@ internal class SonyWifiPanel(
                 link.close()
                 render(link)
             } else {
-                scanner.launch(ScanOptions().setCaptureActivity(SonyQrCaptureActivity::class.java)
-                    .setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan Sony camera Connection QR")
-                    .setBeepEnabled(false).setBarcodeImageEnabled(false).setOrientationLocked(false))
+                scanCameraQr()
             }
         }
         ui.add(card, connect, 8)
@@ -84,10 +83,18 @@ internal class SonyWifiPanel(
         pendingCredentials = null
     }
 
+    fun scanCameraQr() {
+        val link = service()?.sonyWifi ?: return
+        if (link.active) return
+        scanner.launch(ScanOptions().setCaptureActivity(SonyQrCaptureActivity::class.java)
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE).setPrompt("Scan Sony camera Connection QR")
+            .setBeepEnabled(false).setBarcodeImageEnabled(false).setOrientationLocked(false))
+    }
+
     private fun join(credentials: SonyWifiQr) {
         try {
             val link = service()?.sonyWifi ?: return
-            link.connect(credentials)
+            link.connect(credentials, acceptCamera)
             render(link)
         } catch (_: IllegalArgumentException) {
             show("The camera QR has an invalid Wi-Fi name or password.")

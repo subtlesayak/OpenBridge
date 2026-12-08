@@ -1,13 +1,14 @@
 # Current release provenance
 
-The bundled Android runtime inventory resolves 83 coordinates. Media3 1.11.1
-supplies original-video playback, editing and export. Nordic Android BLE Library
+The bundled inventory records Android dependencies and their licences.
+Media3 1.11.1 supplies playback, editing and export in the legacy debug
+editor. Nordic Android BLE Library
 2.11.0 supplies the DJI control connection. GShockAPI 1.8.5 supplies the Casio
 watch input. Guava 33.7.2-android is selected by a runtime version constraint.
 The app credits these libraries, the research references, and the media
 verification tools in Settings → About OpenBridge.
 
-The inventory records licenses for all 83 resolved coordinates, including
+The inventory includes runtime libraries and their
 metadata entries. License assignments were checked against the resolved POMs,
 their parent POMs where applicable, and the pinned upstream license records.
 All distinct license texts found in the runtime AARs and JARs are represented

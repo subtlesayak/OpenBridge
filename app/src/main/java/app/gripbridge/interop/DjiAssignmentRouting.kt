@@ -27,6 +27,15 @@ internal object DjiAssignmentRouting {
 
     fun isModeAware(action: ActionId) = action == shutterByMode
 
+    fun observesCompletion(action: ActionId, inVideoMode: Boolean): Boolean {
+        if (isModeAware(action)) return inVideoMode
+        return when (mappings[action]) {
+            MappingAction.TOGGLE_RECORDING, MappingAction.START_RECORDING, MappingAction.STOP_RECORDING,
+            MappingAction.PHOTO_MODE, MappingAction.VIDEO_MODE -> true
+            else -> false
+        }
+    }
+
     fun dispatch(
         input: InputEvent,
         mapping: MappingAction,

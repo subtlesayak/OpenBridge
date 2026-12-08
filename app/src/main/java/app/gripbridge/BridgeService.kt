@@ -30,12 +30,16 @@ import app.gripbridge.interop.AndroidPhoneDevice
 import app.gripbridge.interop.DeviceActionAdapter
 import app.gripbridge.interop.DeviceActionAdapters
 import app.gripbridge.interop.ControlId
+import app.gripbridge.interop.ControlTest
 import app.gripbridge.interop.Action as DeviceAction
 import app.gripbridge.interop.ActionCapability
 import app.gripbridge.interop.ActionId
 import app.gripbridge.interop.Assignment
 import app.gripbridge.interop.AssignmentEngine
-import app.gripbridge.interop.AssignmentProgress
+import app.gripbridge.interop.AssignmentExecution
+import app.gripbridge.interop.ActionReceipt
+import app.gripbridge.interop.AssignmentHistory
+import app.gripbridge.interop.ActionRequest
 import app.gripbridge.interop.DeviceAssignments
 import app.gripbridge.interop.Device
 import app.gripbridge.interop.DeviceRef
@@ -49,6 +53,7 @@ import app.gripbridge.interop.DjiAssignmentRouting
 import app.gripbridge.interop.LegacyInputEvents
 import app.gripbridge.interop.MediaAssignmentRouting
 import app.gripbridge.interop.MediaEndpointKind
+import app.gripbridge.interop.ObsRecordingAction
 import app.gripbridge.interop.CameraOperation
 import app.gripbridge.interop.WifiCameraBookmarks
 import app.gripbridge.interop.WifiCameraKind
@@ -57,6 +62,12 @@ import app.gripbridge.interop.GadgetbridgeRegistration
 import app.gripbridge.interop.InputEvent
 import app.gripbridge.interop.RoutineAssignmentRouting
 import app.gripbridge.interop.RoutineLaunchResult
+import app.gripbridge.interop.RoutinePlan
+import app.gripbridge.interop.RoutineStep
+import app.gripbridge.interop.SavedOutputDevices
+import app.gripbridge.interop.SavedMicrophone
+import app.gripbridge.interop.SavedComputers
+import app.gripbridge.interop.MicrophoneAction
 import app.gripbridge.interop.LegacyDeviceRegistrations
 import app.gripbridge.gallery.CameraSessionOwnership
 import app.gripbridge.mic.DjiMicUsb
@@ -99,8 +110,14 @@ import app.gripbridge.remote.WakeOnLanTarget
 import java.util.concurrent.atomic.AtomicBoolean
 import org.avmedia.gshockapi.io.IO.WatchButton
 
+internal const val EXTRA_DISCOVERED_CAMERA = "app.gripbridge.extra.DISCOVERED_CAMERA"
+internal const val EXTRA_CONFIRM_CAMERA_AGAIN = "app.gripbridge.extra.CONFIRM_CAMERA_AGAIN"
+
 @SuppressLint("MissingPermission")
 class BridgeService : Service() {
+    internal var cameraSetupError: String? = null
+        private set
+
     inner class LocalBinder : Binder() { val service get() = this@BridgeService }
     private val binder = LocalBinder()
     private val handler = Handler(Looper.getMainLooper())
@@ -192,16 +209,33 @@ class BridgeService : Service() {
         AndroidPhoneDevice.registration(packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_FLASH))
     }
 
-    internal fun registeredDevices(): DeviceDirectory = deviceRegistry.reconcile(
-        LegacyDeviceRegistrations.snapshot(sony.savedPeerAddress, casioWatchAddress, dji.savedCameras) +
-            hidRegistrations.snapshot() + wifiBookmarks.snapshot() +
-            listOfNotNull(GadgetbridgeRegistration.descriptor.takeIf { gadgetbridgeEnabled }, MediaAssignmentRouting.phone) +
-            namedProfiles.savedComputers().mapNotNull { (address, name) -> MediaAssignmentRouting.computer(address, name) } +
-            localPhone +
-            RoutineAssignmentRouting.registration(routines.map {
-                it.id to (profilePrefs.getString("take_${it.id}_name", null) ?: it.label)
-            }),
-    )
+    private val savedMicrophone by lazy {
+        SavedMicrophone(getSharedPreferences("usb_receiver_bookmark_v1", MODE_PRIVATE))
+    }
+
+    private val savedComputers by lazy {
+        SavedComputers(getSharedPreferences("desktop_bookmarks_v1", MODE_PRIVATE))
+    }
+
+    internal fun registeredDevices(): DeviceDirectory {
+        val wifi = wifiBookmarks.snapshot()
+        val legacyX4 = hasSavedX4 && wifi.none { it.ref.adapter == WifiCameraKind.INSTA360.adapter }
+        val integrations = listOfNotNull(
+            GadgetbridgeRegistration.saved(gadgetbridgeEnabled, configured = gadgetbridgeAction != null),
+            SavedOutputDevices.obs(obsAddress),
+            savedMicrophone.registration(),
+            if (legacyX4) SavedOutputDevices.legacyX4() else null,
+        )
+        return deviceRegistry.reconcile(
+            LegacyDeviceRegistrations.snapshot(sony.savedPeerAddress, casioWatchAddress, dji.savedCameras) +
+                hidRegistrations.snapshot() + wifi + integrations +
+                listOf(MediaAssignmentRouting.phone, localPhone) +
+                savedComputers.reconcile(namedProfiles.computerSelections()) +
+                RoutineAssignmentRouting.registration(routines.map {
+                    it.id to (profilePrefs.getString("take_${it.id}_name", null) ?: it.label)
+                }),
+        )
+    }
 
     internal fun addHidInput(descriptor: String): DeviceId? {
         val manager = getSystemService(InputManager::class.java)
@@ -287,7 +321,6 @@ class BridgeService : Service() {
         gamepadRevision++
         gamepadFeedback = ""
         phoneButtonFeedback = ""
-        deviceAssignmentFeedback = ""
     }
     internal var phoneButtonFeedback = ""; private set
     private var phoneButtonReceipt = 0L
@@ -406,11 +439,11 @@ class BridgeService : Service() {
 
     private fun dispatchInsta360(
         target: String, action: SonyCapture?, mode: ShootingMode?, input: InputEvent, shutterInput: ShutterInput?,
-        finish: (TargetDelivery) -> Unit,
+        request: ActionRequest? = null, fromRoutine: Boolean = false, finish: (TargetDelivery) -> Unit,
     ) {
         val unavailable = when {
             input.receivedAtNanos <= insta360.readyAtNanos -> "Camera connection changed. Press again."
-            takeMacros.executing -> "Wait for the running routine."
+            takeMacros.executing && !fromRoutine -> "Wait for the running routine."
             action == SonyCapture.PHOTO -> shutterInput?.let(::shutterBlock)
             else -> null
         }
@@ -418,7 +451,7 @@ class BridgeService : Service() {
             finish(TargetDelivery.failed(unavailable))
             return
         }
-        val deadline = SystemClock.elapsedRealtime() + 12_000
+        val deadline = minOf(SystemClock.elapsedRealtime() + 12_000, request?.deadlineMs ?: Long.MAX_VALUE)
         val operation = mode?.let(CameraOperation::from) ?: action?.let(CameraOperation::from)
         if (operation == null) {
             finish(TargetDelivery.failed("Choose a supported X4 action."))
@@ -426,8 +459,9 @@ class BridgeService : Service() {
         }
         routeWifiCamera(input, WifiCameraKind.INSTA360, target, operation,
             execute = { receipt ->
-                if (mode != null) insta360.selectMode(target, mode, deadline, receipt)
-                else insta360.capture(target, action == SonyCapture.PHOTO, action == SonyCapture.START, deadline, receipt)
+                val cancel = if (mode != null) insta360.selectMode(target, mode, deadline, receipt)
+                    else insta360.capture(target, action == SonyCapture.PHOTO, action == SonyCapture.START, deadline, receipt)
+                if (cancel != null) request?.onCancel(cancel)
             },
             onReceipt = finish,
         )
@@ -574,7 +608,8 @@ class BridgeService : Service() {
             PadAction.STOP_TAKE -> TakeMacro.STOP.routine
             else -> null
         }
-        if (!button.onScreen && !canAssignRoutine(slot.routine, selectedRoutine)) return false
+        if ((!button.onScreen || routineDeviceActions(selectedRoutine?.id).isNotEmpty()) &&
+            !canAssignRoutine(slot.routine, selectedRoutine)) return false
         if (action == PadAction.RUN_ROUTINE && routine !in routines) {
             remoteFeedback = "Choose an available routine."
             return false
@@ -598,9 +633,9 @@ class BridgeService : Service() {
         return true
     }
 
-    internal fun observeGamepad(detail: String) {
+    internal fun observeGamepad(detail: String, descriptor: String? = null) {
         if (inputIdentificationActive) {
-            identifyInput(detail)
+            identifyInput(detail, source = descriptor?.let(::controllerDevice))
             return
         }
         gamepadReceipt++
@@ -614,6 +649,7 @@ class BridgeService : Service() {
 
     internal fun stopGamepadInput() {
         gamepadReceipt++
+        cancelDeviceAssignments("Controller input ended. Outcome unknown.", ShutterInput.GAMEPAD)
         if (gamepadMacro) takeMacros.cancel("Gamepad disconnected or lost focus. Press again when ready.")
         dji.discardUnsentGamepadActions()
         secondaryCamera?.discardUnsentGamepadActions()
@@ -640,11 +676,12 @@ class BridgeService : Service() {
         DeviceAssignments.decode(profilePrefs.getString(DeviceAssignments.key(trigger),
             profilePrefs.getString(DeviceAssignments.legacyKey(trigger), null)))
 
-    private fun registeredAssignmentEntries(): Map<String, List<DeviceAction>> {
+    private fun registeredAssignmentEntries(includeDisabledInputs: Boolean = true): Map<String, List<DeviceAction>> {
         val values = profilePrefs.all
         val keys = DeviceAssignments.localKeys(values)
         if (keys.isEmpty()) return emptyMap()
-        val registered = registeredDevices().devices.mapTo(mutableSetOf()) { it.id }
+        val registered = registeredDevices().devices.filter { includeDisabledInputs || it.enabled }
+            .mapTo(mutableSetOf(), Device::id)
         return keys.filter { DeviceAssignments.source(it) in registered }
             .associateWith { DeviceAssignments.decode(values[it] as? String) }
     }
@@ -653,8 +690,7 @@ class BridgeService : Service() {
 
     internal fun availableDeviceActions(trigger: Trigger): Map<Device, List<ActionCapability>> {
         val current = setOf(DeviceAssignments.key(trigger), DeviceAssignments.legacyKey(trigger))
-        val used = if (shareRoutinesAcrossRemotes) emptySet() else registeredAssignmentEntries()
-            .filterKeys { it !in current }.values.flatten().toSet()
+        val used = if (shareRoutinesAcrossRemotes) emptySet() else occupiedDeviceActions(current)
         val availableRoutines = availableSharedActions(current).mapTo(mutableSetOf()) {
             RoutineAssignmentRouting.actionId(it.id)
         }
@@ -670,8 +706,7 @@ class BridgeService : Service() {
     internal fun setDeviceAssignment(trigger: Trigger, actions: List<DeviceAction>): Boolean {
         val devices = registeredDevices()
         val source = devices.find(trigger.device)
-        val control = source?.capabilities?.controls?.firstOrNull { it.id == trigger.control }
-        if (source == null || !supportsDeviceAssignments(source) || control == null || trigger.gesture !in control.gestures) {
+        if (source == null || !supportsDeviceAssignments(source) || DeviceAssignments.control(source, trigger) == null) {
             remoteFeedback = "The input control is no longer available."
             return false
         }
@@ -681,6 +716,16 @@ class BridgeService : Service() {
         }
         val previous = deviceAssignment(trigger)
         if (previous == actions) return true
+        val routineTarget = devices[RoutineAssignmentRouting.ref]?.id
+        val expanded = actions.flatMap { action ->
+            if (routineTarget != null && action.device == routineTarget) {
+                routineDeviceActions(RoutineAssignmentRouting.routineId(action.id)).toList()
+            } else listOf(action)
+        }
+        if (expanded.size != expanded.toSet().size) {
+            remoteFeedback = "An action already runs in a routine on this input."
+            return false
+        }
         val added = actions - previous.toSet()
         if (added.any { action -> devices.find(action.device)?.capabilities?.actions?.none {
                 it.id == action.id && !it.requiresConfiguration
@@ -704,37 +749,91 @@ class BridgeService : Service() {
     }
 
     internal var deviceAssignmentFeedback = ""; private set
+    private val assignmentHistory = AssignmentHistory()
+    internal val latestAssignment get() = assignmentHistory.latest
+    internal fun recentAssignments() = assignmentHistory.recent()
+
     private var assignmentRun = 0L
     private val assignmentRuns = mutableMapOf<ShutterInput?, Long>()
+    private val activeAssignments = mutableMapOf<AssignmentExecution, ShutterInput?>()
+
+    private fun cancelDeviceAssignments(reason: String, origin: ShutterInput? = null) {
+        if (origin == null) assignmentRuns.clear() else assignmentRuns.remove(origin)
+        val affected = activeAssignments.filterValues { origin == null || it == origin }.keys
+        for (execution in affected) execution.cancel(reason)
+        if (origin == null) deviceAssignmentFeedback = ""
+    }
+
+    private data class DeviceActionOrigin(
+        val input: ShutterInput?,
+        val fromRoutine: Boolean = false,
+        val preparedMedia: (() -> TargetDelivery)? = null,
+    )
+
     private val deviceActions by lazy {
-        DeviceActionAdapters<ShutterInput?, TargetDelivery>(mapOf(
-            MediaEndpointKind.PHONE.adapter to DeviceActionAdapter { _, _, action, _, _, complete ->
-                complete(MediaAssignmentRouting.mapping(action)?.let { mediaOutput.dispatch(mediaTarget, it) }
-                    ?: TargetDelivery.failed("Media action unavailable."))
+        DeviceActionAdapters<DeviceActionOrigin, ActionReceipt>(mapOf(
+            MediaEndpointKind.PHONE.adapter to DeviceActionAdapter { _, _, action, _, origin, _, complete ->
+                val delivery = origin.preparedMedia?.invoke()
+                    ?: MediaAssignmentRouting.mapping(action)?.let { mediaOutput.dispatch(mediaTarget, it) }
+                    ?: TargetDelivery.failed("Media action unavailable.")
+                complete(ActionReceipt(delivery))
             },
-            MediaEndpointKind.COMPUTER.adapter to DeviceActionAdapter { _, ref, action, _, _, complete ->
-                complete(MediaAssignmentRouting.mapping(action)?.let { desktop.prepareRoutineAction(ref.localId, it)() }
-                    ?: TargetDelivery.failed("Computer media action unavailable."))
+            MediaEndpointKind.COMPUTER.adapter to DeviceActionAdapter { _, ref, action, _, origin, _, complete ->
+                val delivery = origin.preparedMedia?.invoke()
+                    ?: MediaAssignmentRouting.mapping(action)?.let { desktop.prepareRoutineAction(ref.localId, it)() }
+                    ?: TargetDelivery.failed("Computer media action unavailable.")
+                complete(ActionReceipt(delivery))
             },
-            LegacyDeviceRegistrations.djiAdapter to DeviceActionAdapter { _, ref, action, input, origin, complete ->
-                registeredDjiAction(input, ref.localId, action, origin, complete)
+            LegacyDeviceRegistrations.djiAdapter to DeviceActionAdapter { _, ref, action, input, origin, request, complete ->
+                registeredDjiAction(input, ref.localId, action, origin.input, request, complete)
             },
-            WifiCameraKind.SONY.adapter to DeviceActionAdapter { device, _, action, input, origin, complete ->
-                registeredWifiAction(input, device, action, origin, complete)
+            WifiCameraKind.SONY.adapter to DeviceActionAdapter { device, _, action, input, origin, request, complete ->
+                registeredWifiAction(input, device, action, origin, request, complete)
             },
-            WifiCameraKind.INSTA360.adapter to DeviceActionAdapter { device, _, action, input, origin, complete ->
-                registeredWifiAction(input, device, action, origin, complete)
+            WifiCameraKind.INSTA360.adapter to DeviceActionAdapter { device, _, action, input, origin, request, complete ->
+                registeredWifiAction(input, device, action, origin, request, complete)
             },
-            AndroidPhoneDevice.ref.adapter to DeviceActionAdapter { _, _, action, _, _, complete ->
-                complete(AndroidPhoneDevice.command(action)?.let(phoneControls::send)
-                    ?: TargetDelivery.failed("Phone action unavailable."))
+            AndroidPhoneDevice.ref.adapter to DeviceActionAdapter { _, _, action, _, _, _, complete ->
+                val delivery = AndroidPhoneDevice.command(action)?.let(phoneControls::send)
+                    ?: TargetDelivery.failed("Phone action unavailable.")
+                complete(ActionReceipt(delivery, observedCompletion = true))
             },
-            RoutineAssignmentRouting.ref.adapter to DeviceActionAdapter { _, _, action, input, origin, complete ->
-                val routine = findRoutine(RoutineAssignmentRouting.routineId(action))
-                if (routine == null) complete(TargetDelivery.failed("Choose a saved routine."))
-                else runTakeMacro(routine, receivedAtNanos = input.receivedAtNanos.takeIf { it > 0 },
-                    gamepad = origin == ShutterInput.GAMEPAD, shutterInput = origin, sourceEvent = input,
-                    onFinished = complete)?.let { complete(TargetDelivery.failed(it)) }
+            SavedOutputDevices.obsAdapter to DeviceActionAdapter { _, ref, action, _, _, request, complete ->
+                val command = ObsRecordingAction.entries.firstOrNull { it.capability.id == action }
+                if (command == null) {
+                    complete(ActionReceipt(TargetDelivery.failed("OBS action unavailable.")))
+                } else {
+                    val cancel = sendObs(ObsAction.Recording(command.recording), request.deadlineMs, expected = ref) { delivery ->
+                        complete(ActionReceipt(delivery, observedCompletion = true))
+                    }
+                    if (cancel != null) request.onCancel(cancel)
+                }
+            },
+            SavedOutputDevices.microphoneAdapter to DeviceActionAdapter { _, ref, action, _, _, request, complete ->
+                val command = MicrophoneAction.entries.firstOrNull { it.capability.id == action }
+                if (command == null) {
+                    complete(ActionReceipt(TargetDelivery.failed("USB microphone action unavailable.")))
+                } else {
+                    val target = routineMic?.takeIf { SavedOutputDevices.receiverRef(it.identity) == ref }
+                    val task = sendMicrophoneClipping(target, command.clippingEnabled, request.deadlineMs) { delivery ->
+                        complete(ActionReceipt(delivery, observedCompletion = true))
+                    }
+                    if (task != null) request.onCancel { task.cancel(true) }
+                }
+            },
+            RoutineAssignmentRouting.ref.adapter to DeviceActionAdapter { _, _, action, input, origin, request, complete ->
+                if (origin.fromRoutine) {
+                    complete(ActionReceipt(TargetDelivery.failed("Choose a device action for this routine step.")))
+                } else {
+                    val routine = findRoutine(RoutineAssignmentRouting.routineId(action))
+                    if (routine == null) complete(ActionReceipt(TargetDelivery.failed("Choose a saved routine.")))
+                    else {
+                        request.onCancel { takeMacros.cancel("Assignment interrupted.", owner = request) }
+                        runTakeMacro(routine, receivedAtNanos = input.receivedAtNanos.takeIf { it > 0 },
+                            gamepad = origin.input == ShutterInput.GAMEPAD, shutterInput = origin.input, sourceEvent = input,
+                            executionOwner = request, onFinished = complete)?.let { complete(ActionReceipt(TargetDelivery.failed(it))) }
+                    }
+                }
             },
         ))
     }
@@ -747,49 +846,60 @@ class BridgeService : Service() {
         show: (String) -> Unit,
     ) {
         val devices = registeredDevices()
-        val revision = gamepadRevision
         val run = ++assignmentRun
         assignmentRuns[shutterInput] = run
-        val progress = AssignmentProgress(assigned, TargetDelivery::accepted)
-        fun render(results: List<Pair<DeviceAction, TargetDelivery?>>) {
+        assignmentHistory.start(run, input, assigned, devices, System.currentTimeMillis())
+        fun current() = assignmentRuns[shutterInput] == run && isCurrent()
+        fun render(results: List<Pair<DeviceAction, ActionReceipt?>>) {
             val summary = results.joinToString("\n") { (action, receipt) ->
-                val name = devices.find(action.device)?.label ?: "Saved output"
-                val state = when (receipt?.state) {
-                    null, TargetDelivery.State.WAITING -> "Waiting"
-                    TargetDelivery.State.SENT -> "Sent"
-                    TargetDelivery.State.ACKNOWLEDGED -> "Acknowledged"
-                    TargetDelivery.State.FAILED -> "Failed"
-                    TargetDelivery.State.UNKNOWN -> "Unconfirmed"
-                }
-                listOfNotNull(name, state, receipt?.detail?.takeIf(String::isNotBlank)).joinToString(" · ")
+                val label = DeviceAssignments.actionLabel(devices, action)
+                val state = receipt?.status?.label ?: "Waiting"
+                listOfNotNull(label, state, receipt?.delivery?.detail?.takeIf(String::isNotBlank)).joinToString(" · ")
             }
             if (assignmentRun == run) deviceAssignmentFeedback = summary
-            show(summary)
+            if (current()) show(summary)
         }
-        fun settle(action: DeviceAction, delivery: TargetDelivery) {
-            if (revision != gamepadRevision || assignmentRuns[shutterInput] != run || !isCurrent()) return
-            val update = progress.record(action, delivery) ?: return
-            if (update.firstSuccess) confirmMappingDelivery(delivery)
-            else if (update.results.all { it.second != null && it.second?.accepted == false }) vibrateMapping(false)
+        lateinit var execution: AssignmentExecution
+        execution = AssignmentExecution(assigned, SystemClock::elapsedRealtime, timeoutMs = { action ->
+            if (devices.find(action.device)?.adapter == RoutineAssignmentRouting.ref.adapter) {
+                // The routine runner keeps its own per-step deadlines and advances on bridge ticks.
+                (RoutineStepKind.entries.size + RoutinePlan.MAX_DEVICE_STEPS) *
+                    (MacroStepPolicy.MAX_TIMEOUT_SECONDS + 1) * 1_000L + 5_000L
+            } else 15_000L
+        }) { update ->
+            assignmentHistory.update(run, update.results)
+            if (!execution.running) activeAssignments.remove(execution)
+            if (current()) {
+                if (update.firstSuccess) confirmMappingDelivery(update.receipt.delivery)
+                else if (update.results.all { it.second?.accepted == false }) vibrateMapping(false)
+            }
             render(update.results)
         }
-        render(progress.current())
-        val decisions = AssignmentEngine<TargetDelivery> { id -> deviceActions.endpoint(devices, id, shutterInput) }
-            .route(input, listOf(Assignment(input.trigger, assigned)), isolateDispatchFailures = true, onReceipt = ::settle)
-        for (decision in decisions) {
-            val reason = when (decision.outcome) {
-                AssignmentEngine.Outcome.UNAVAILABLE -> "The assigned device is unavailable."
-                AssignmentEngine.Outcome.UNSUPPORTED -> "The assigned action is unavailable."
-                AssignmentEngine.Outcome.DISPATCH_FAILED -> "The output could not accept the request."
-                else -> continue
+        activeAssignments[execution] = shutterInput
+        render(execution.results())
+        dispatchDeviceActions(devices, input, assigned, DeviceActionOrigin(shutterInput), execution)
+    }
+
+    private fun dispatchDeviceActions(
+        devices: DeviceDirectory, input: InputEvent, assigned: List<DeviceAction>, origin: DeviceActionOrigin,
+        execution: AssignmentExecution,
+    ) {
+        val decisions = AssignmentEngine<ActionReceipt> { id ->
+            deviceActions.endpoint(devices, id, origin, execution::request)
+        }.route(input, listOf(Assignment(input.trigger, assigned)), isolateDispatchFailures = true, onReceipt = execution::record)
+        for ((action, outcome) in decisions) {
+            when (outcome) {
+                AssignmentEngine.Outcome.UNAVAILABLE -> execution.record(action, TargetDelivery.failed("The assigned device is unavailable."))
+                AssignmentEngine.Outcome.UNSUPPORTED -> execution.record(action, TargetDelivery.failed("The assigned action is unavailable."))
+                AssignmentEngine.Outcome.DISPATCH_FAILED -> execution.failedDispatch(action)
+                else -> Unit
             }
-            settle(decision.action, TargetDelivery.failed(reason))
         }
     }
 
     private fun registeredDjiAction(
         input: InputEvent, address: String, action: ActionId,
-        shutterInput: ShutterInput?, onReceipt: (TargetDelivery) -> Unit,
+        shutterInput: ShutterInput?, request: ActionRequest, onReceipt: (ActionReceipt) -> Unit,
     ) {
         val client = gamepadDjiLink(address)
         val mapping = DjiAssignmentRouting.mapping(action)
@@ -801,41 +911,52 @@ class BridgeService : Service() {
             else -> null
         }
         if (problem != null) {
-            onReceipt(TargetDelivery.failed(problem))
+            onReceipt(ActionReceipt(TargetDelivery.failed(problem)))
             return
         }
-        checkNotNull(client).remoteAction(gamepad = shutterInput == ShutterInput.GAMEPAD) {
-            if (DjiAssignmentRouting.isModeAware(action)) client.session.shutterByMode(onReceipt)
-            else coordinator.dispatchCameraAction(checkNotNull(mapping), "Assigned control", onReceipt, client.session)
+        checkNotNull(client)
+        request.onCancel { client.discardUnsentAction(request) }
+        client.remoteAction(gamepad = shutterInput == ShutterInput.GAMEPAD,
+            limit = DjiCameraClient.WriteLimit(request, request.deadlineMs)) {
+            val observedCompletion = DjiAssignmentRouting.observesCompletion(action, client.session.inVideoMode)
+            fun receive(delivery: TargetDelivery) = onReceipt(ActionReceipt(delivery, observedCompletion))
+            if (DjiAssignmentRouting.isModeAware(action)) client.session.shutterByMode(::receive)
+            else coordinator.dispatchCameraAction(checkNotNull(mapping), "Assigned control", ::receive, client.session)
         }
     }
 
     private fun registeredWifiAction(
         input: InputEvent, device: Device, action: ActionId,
-        shutterInput: ShutterInput?, onReceipt: (TargetDelivery) -> Unit,
+        origin: DeviceActionOrigin, request: ActionRequest, onReceipt: (ActionReceipt) -> Unit,
     ) {
         val kind = if (device.adapter == WifiCameraKind.SONY.adapter) WifiCameraKind.SONY else WifiCameraKind.INSTA360
         val key = if (kind == WifiCameraKind.SONY) sonyWifi.cameraKey else insta360.key
         val operation = CameraOperation.entries.firstOrNull { it.action == action }
         val actual = key?.let { registeredDevices()[kind.ref(it)]?.id }
         if (key == null || actual != device.id || operation == null) {
-            onReceipt(TargetDelivery.failed("Reconnect the assigned camera."))
+            onReceipt(ActionReceipt(TargetDelivery.failed("Reconnect the assigned camera.")))
             return
         }
         val capture = SonyCapture.entries.firstOrNull { CameraOperation.from(it) == operation }
         if (kind == WifiCameraKind.INSTA360) {
             val mode = ShootingMode.entries.firstOrNull { CameraOperation.from(it) == operation }
-            dispatchInsta360(key, capture, mode, input, shutterInput, onReceipt)
+            dispatchInsta360(key, capture, mode, input, origin.input, request, origin.fromRoutine) { delivery ->
+                onReceipt(ActionReceipt(delivery, observedCompletion = true))
+            }
             return
         }
         val problem = when {
             input.receivedAtNanos <= sonyWifi.controlsReadyAtNanos -> "Camera connection changed. Press again."
             capture == null -> "The camera control is unavailable."
-            capture == SonyCapture.PHOTO -> shutterInput?.let(::shutterBlock)
+            capture == SonyCapture.PHOTO -> origin.input?.let(::shutterBlock)
             else -> null
         }
-        if (problem != null) onReceipt(TargetDelivery.failed(problem))
-        else sonyWifi.capture(key, checkNotNull(capture), gamepad = shutterInput == ShutterInput.GAMEPAD, onReceipt)
+        if (problem != null) onReceipt(ActionReceipt(TargetDelivery.failed(problem)))
+        else {
+            request.onCancel { sonyWifi.cancelCapture(owner = request) }
+            sonyWifi.captureOwned(key, checkNotNull(capture), origin.input == ShutterInput.GAMEPAD,
+                request, request.deadlineMs) { delivery -> onReceipt(ActionReceipt(delivery)) }
+        }
     }
 
     private fun triggerForController(device: DeviceId, button: PadButton) =
@@ -852,7 +973,7 @@ class BridgeService : Service() {
     internal fun acceptHidGamepad(name: String, descriptor: String, button: PadButton, dryRun: Boolean, eventUptimeMs: Long) {
         val device = controllerDevice(descriptor)
         if (device != null && controllerIdentityIsShared(descriptor)) {
-            observeGamepad("$name · Disconnect the other matching input to use its saved mappings.")
+            observeGamepad("$name · Disconnect the other matching input to use its saved mappings.", descriptor)
             return
         }
         acceptGamepad(name, button, dryRun, eventUptimeMs, device)
@@ -866,14 +987,15 @@ class BridgeService : Service() {
         val onScreen = button.onScreen
         val shutterInput = ShutterInput.GAMEPAD.takeUnless { onScreen }
         if (inputIdentificationActive) {
-            identifyInput("$device · ${button.label} · Press", IdentifiedControl.Controller(button, deviceId))
+            val trigger = deviceId?.let { triggerForController(it, button) }
+            val control = IdentifiedControl.Controller(button, deviceId.takeUnless { onScreen })
+            identifyInput("$device · ${button.label} · Press", control, trigger)
             return
         }
         val assigned = deviceId?.let { deviceAssignment(triggerForController(it, button)) }.orEmpty()
         if (deviceId != null && assigned.isNotEmpty()) {
             val receipt = if (onScreen) ++phoneButtonReceipt else ++gamepadReceipt
-            val revision = gamepadRevision
-            fun current() = revision == gamepadRevision && receipt == (if (onScreen) phoneButtonReceipt else gamepadReceipt)
+            fun current() = receipt == (if (onScreen) phoneButtonReceipt else gamepadReceipt)
             fun show(result: String) {
                 if (!current()) return
                 val message = "$device · ${button.label} · $result"
@@ -950,7 +1072,7 @@ class BridgeService : Service() {
         val event = LegacyInputEvents.activation(source, ControlId(button.name), detectedAt)
         if (instaTarget != null) {
             dispatchInsta360(instaTarget, action.explicitCameraCapture(), action.shootingMode(),
-                event, shutterInput, ::delivered)
+                event, shutterInput, finish = ::delivered)
             return
         }
         if (sonyTarget != null && sonyAction != null) {
@@ -1112,6 +1234,7 @@ class BridgeService : Service() {
 
     internal fun selectRoutineMic(device: UsbDevice, identity: DjiMicUsbProtocol.Identity) {
         if (identity.serial.isBlank() || micUsb?.available(device) != true) return
+        savedMicrophone.remember(identity)
         val target = MicTarget(device, identity)
         if (target != routineMic) {
             routineMic = target
@@ -1122,6 +1245,10 @@ class BridgeService : Service() {
 
     internal fun routineMicIdentity() = routineMic?.takeIf { micUsb?.available(it.device) == true }?.identity
 
+    internal fun forgetMicrophone(ref: DeviceRef) {
+        if (routineMicIdentity()?.let(SavedOutputDevices::receiverRef) != ref) savedMicrophone.forget(ref)
+    }
+
     private fun micNeedsReassignment(settings: TakeMacroSettings, target: MicTarget?) =
         settings.micNeedsAssignment ||
             (target != null && settings.micReceiverSerial?.let { it != target.identity.serial } == true)
@@ -1130,32 +1257,39 @@ class BridgeService : Service() {
         val enabled = settings.micPreset.clippingEnabled ?: return null
         var task: Future<*>? = null
         return TakeMacroRunner.Step("USB microphone", settings.mic,
-            cancel = { task?.cancel(true) }, kind = RoutineStepKind.MIC) { deadline, finish ->
-            val usb = micUsb
+            cancel = { task?.cancel(true) }, kind = RoutineStepKind.MIC, observesCompletion = true) { deadline, finish ->
             if (micNeedsReassignment(settings, target)) {
                 finish(TargetDelivery.failed("Reassign the USB microphone in this routine."))
-            } else if (target == null || target !== routineMic || usb?.available(target.device) != true) {
-                finish(TargetDelivery.failed("Read your USB receiver in Devices before running this step."))
             } else {
-                task = micWorker.submit {
-                    val change = DjiMicUsb.Change(target.identity, enabled) { routineMic === target }
-                    val result = runCatching { usb.read(target.device, change, deadline) }.fold(
-                        onSuccess = {
-                            when {
-                                it.confirmed -> TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, it.message)
-                                it.unconfirmed -> TargetDelivery(TargetDelivery.State.UNKNOWN, it.message)
-                                else -> TargetDelivery.failed(it.message)
-                            }
-                        },
-                        onFailure = { TargetDelivery(TargetDelivery.State.UNKNOWN, "USB request interrupted. Read receiver status.") },
-                    )
-                    handler.post {
-                        val current = routineMic === target && runCatching { usb.available(target.device) }
-                            .getOrDefault(false)
-                        finish(if (current) result else TargetDelivery(TargetDelivery.State.UNKNOWN,
-                            "USB microphone connection changed. Read the receiver to verify the setting."))
+                task = sendMicrophoneClipping(target, enabled, deadline, finish)
+            }
+        }
+    }
+
+    private fun sendMicrophoneClipping(
+        target: MicTarget?, enabled: Boolean, deadline: Long, finish: (TargetDelivery) -> Unit,
+    ): Future<*>? {
+        val usb = micUsb
+        if (target == null || target !== routineMic || usb?.available(target.device) != true) {
+            finish(TargetDelivery.failed("Read the assigned USB receiver in Devices before sending this action."))
+            return null
+        }
+        return micWorker.submit {
+            val change = DjiMicUsb.Change(target.identity, enabled) { routineMic === target }
+            val result = runCatching { usb.read(target.device, change, deadline) }.fold(
+                onSuccess = {
+                    when {
+                        it.confirmed -> TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, it.message)
+                        it.unconfirmed -> TargetDelivery(TargetDelivery.State.UNKNOWN, it.message)
+                        else -> TargetDelivery.failed(it.message)
                     }
-                }
+                },
+                onFailure = { TargetDelivery(TargetDelivery.State.UNKNOWN, "USB request interrupted. Read receiver status.") },
+            )
+            handler.post {
+                val current = routineMic === target && runCatching { usb.available(target.device) }.getOrDefault(false)
+                finish(if (current) result else TargetDelivery(TargetDelivery.State.UNKNOWN,
+                    "USB microphone connection changed. Read the receiver to verify the setting."))
             }
         }
     }
@@ -1209,19 +1343,26 @@ class BridgeService : Service() {
         sendObs(action, SystemClock.elapsedRealtime() + 8000, output) { obsFeedback = it.detail }
     }
 
-    private fun sendObs(action: ObsAction, deadlineMs: Long, output: ObsOutput = obsOutput,
-        complete: (TargetDelivery) -> Unit) {
+    private fun sendObs(
+        action: ObsAction, deadlineMs: Long, output: ObsOutput = obsOutput, expected: DeviceRef? = null,
+        complete: (TargetDelivery) -> Unit,
+    ): (() -> Unit)? {
         if (obsPermissionRequired) {
-            complete(TargetDelivery.failed("Allow Local network access in Remote before using OBS."))
-            return
+            complete(TargetDelivery.failed("Allow Local network access under Devices → Outputs → OBS Studio."))
+            return null
         }
         val credentials = runCatching { obsSettings.credentials() }.getOrNull()
         if (credentials == null) {
-            complete(TargetDelivery.failed("Configure the OBS connection in Remote."))
-            return
+            complete(TargetDelivery.failed("Configure OBS Studio under Devices → Outputs."))
+            return null
         }
-        if (!output.execute(credentials, action, deadlineMs, complete))
-            complete(TargetDelivery.failed("An OBS request is already running."))
+        if (expected != null && SavedOutputDevices.obsRef(credentials.address) != expected) {
+            complete(TargetDelivery.failed("The assigned OBS connection is unavailable."))
+            return null
+        }
+        val cancel = output.execute(credentials, action, deadlineMs, complete)
+        if (cancel == null) complete(TargetDelivery.failed("An OBS request is already running."))
+        return cancel
     }
     internal val combinedActions get() = CombinedActions(
         photo = profilePrefs.getBoolean("combined_photo", false),
@@ -1262,7 +1403,10 @@ class BridgeService : Service() {
 
     private fun findRoutine(id: String?) = id?.let { saved -> routines.firstOrNull { it.id == saved } }
 
-    private fun routineBindings(includePhoneButtons: Boolean = false): Map<String, String> = buildMap {
+    private fun routineBindings(
+        includePhoneButtons: Boolean = false,
+        includeDisabledInputs: Boolean = true,
+    ): Map<String, String> = buildMap {
         for (mode in RemoteProfile.entries) for (key in assignableRemoteKeys) {
             sonyTakeMacro(key, mode)?.let { put(sonyRoutineKey(mode, key), it.id) }
         }
@@ -1280,19 +1424,74 @@ class BridgeService : Service() {
             }
             if (id != null) put(slot.routine, id)
         }
-        for (gesture in GadgetbridgeGesture.entries) {
-            gadgetbridgeRoutine(gesture)?.let { put(gesture.preferenceKey, it.id) }
+        if (includeDisabledInputs || gadgetbridgeEnabled) {
+            for (gesture in GadgetbridgeGesture.entries) {
+                gadgetbridgeRoutine(gesture)?.let { put(gesture.preferenceKey, it.id) }
+            }
         }
         casioShortRoutine?.let { put("casio_short_routine", it.id) }
         for (slot in CasioHoldSlot.entries) casioHoldRoutine(slot)?.let { put(slot.valueKey, it.id) }
         val devices = registeredDevices()
         val phone = devices[AndroidPhoneDevice.ref]?.id
         val routineDevice = devices[RoutineAssignmentRouting.ref]?.id
-        for ((key, actions) in registeredAssignmentEntries()) {
+        for ((key, actions) in registeredAssignmentEntries(includeDisabledInputs)) {
             if (!includePhoneButtons && DeviceAssignments.source(key) == phone) continue
             val action = actions.firstOrNull { it.device == routineDevice } ?: continue
             findRoutine(RoutineAssignmentRouting.routineId(action.id))?.let { put(key, it.id) }
         }
+    }
+
+    private fun routineDevicePlan(id: String) =
+        RoutinePlan.read(profilePrefs.getString("take_${id}_${RoutinePlan.FIELD}", null), RoutineStepKind.slots)
+
+    private fun routineDeviceActions(id: String?): Set<DeviceAction> {
+        val routine = findRoutine(id) ?: return emptySet()
+        return routineDeviceActions(routine, takeMacroSettings(routine))
+    }
+
+    private fun routineDeviceActions(take: RoutineRef, settings: TakeMacroSettings): Set<DeviceAction> = buildSet {
+        addAll(settings.deviceSteps.mapNotNull { it.action })
+        if (settings.obsRecording && !settings.obsNeedsAssignment) {
+            val obs = obsAddress?.let { registeredDevices()[SavedOutputDevices.obsRef(it)] }
+            if (obs != null) {
+                val recording = if (take.isCustom) settings.recording else take.recording
+                val command = if (recording) ObsRecordingAction.START else ObsRecordingAction.STOP
+                add(DeviceAction(obs.id, command.capability.id))
+            }
+        }
+        val clipping = settings.micPreset.clippingEnabled ?: return@buildSet
+        if (settings.micNeedsAssignment) return@buildSet
+        val saved = savedMicrophone.registration()?.ref ?: return@buildSet
+        if (settings.micReceiverSerial?.let(SavedOutputDevices::receiverRef)?.let { it != saved } == true) return@buildSet
+        val receiver = registeredDevices()[saved] ?: return@buildSet
+        val command = MicrophoneAction.entries.first { it.clippingEnabled == clipping }
+        add(DeviceAction(receiver.id, command.capability.id))
+    }
+
+    private fun occupiedDeviceActions(exceptSlots: Set<String>): Set<DeviceAction> {
+        val direct = registeredAssignmentEntries().filterKeys { it !in exceptSlots }.values.flatten()
+        val routineIds = routineBindings(includePhoneButtons = true).filterKeys { it !in exceptSlots }.values.toSet()
+        return direct.toSet() + routineIds.flatMap(::routineDeviceActions)
+    }
+
+    internal fun availableRoutineDeviceActions(take: RoutineRef): Map<Device, List<ActionCapability>> {
+        val slots = routineBindings(includePhoneButtons = true).filterValues { it == take.id }.keys
+        val usedDirectlyOnSameInput = if (slots.isEmpty()) emptySet() else registeredAssignmentEntries()
+            .filterKeys { it in slots }.values.flatten().toSet()
+        val reserved = if (shareRoutinesAcrossRemotes || slots.isEmpty()) usedDirectlyOnSameInput
+            else usedDirectlyOnSameInput + occupiedDeviceActions(slots)
+        return DeviceAssignments.endpoints(registeredDevices().devices.filter(Device::listed)).mapValues { (device, actions) ->
+            actions.filter { DeviceAction(device.id, it.id) !in reserved }
+        }.filterValues { it.isNotEmpty() }
+    }
+
+    private fun hasSharedRoutineDeviceActions(): Boolean {
+        val bindings = routineBindings(includePhoneButtons = true)
+        val direct = registeredAssignmentEntries()
+        val claims = (bindings.keys + direct.keys).flatMap { slot ->
+            direct[slot].orEmpty().toSet() + routineDeviceActions(bindings[slot])
+        }
+        return claims.size != claims.toSet().size
     }
 
     private fun phoneActionKey(settings: TakeMacroSettings): Pair<PhoneControl, String?>? =
@@ -1304,7 +1503,8 @@ class BridgeService : Service() {
     internal fun setShareRoutinesAcrossRemotes(enabled: Boolean): Boolean {
         if (enabled == shareRoutinesAcrossRemotes) return true
         if (!enabled && (routineBindings().values.groupingBy { it }.eachCount().values.any { it > 1 } ||
-                registeredAssignments().groupingBy { it }.eachCount().values.any { it > 1 })) {
+                registeredAssignments().groupingBy { it }.eachCount().values.any { it > 1 } ||
+                hasSharedRoutineDeviceActions())) {
             remoteFeedback = "Remove duplicate assignments before turning off sharing."
             return false
         }
@@ -1314,8 +1514,9 @@ class BridgeService : Service() {
     }
 
     internal fun availableSharedActions(slot: String): List<RoutineRef> {
-        if (PadButton.phoneButtons.any { slot == "gamepad_${it.name}_routine" }) return routines
-        return availableSharedActions(setOf(slot))
+        val shared = availableSharedActions(setOf(slot))
+        if (PadButton.phoneButtons.none { slot == "gamepad_${it.name}_routine" }) return shared
+        return routines.filter { it in shared || routineDeviceActions(it.id).isEmpty() }
     }
 
     private fun availableSharedActions(slots: Set<String>): List<RoutineRef> {
@@ -1323,10 +1524,12 @@ class BridgeService : Service() {
         val used = bindings.filterKeys { it !in slots }.values.toSet()
         val assignedHere = slots.mapNotNull(bindings::get).toSet()
         val occupied = routines.filter { it.id in used }.mapNotNull { phoneActionKey(takeMacroSettings(it)) }.toSet()
+        val deviceActions = if (shareRoutinesAcrossRemotes) emptySet() else occupiedDeviceActions(slots)
         return routines.filter { routine ->
             routine.id in assignedHere ||
                 (shareRoutinesAcrossRemotes && routine.id in used) ||
                 (routine.id !in used && phoneActionKey(takeMacroSettings(routine)) !in occupied &&
+                    routineDeviceActions(routine.id).none(deviceActions::contains) &&
                     CasioHoldSlot.entries.none { hold ->
                         casioHoldAction(hold) == CasioCnctAction.OPEN_APP &&
                             phoneActionKey(takeMacroSettings(routine)) == (PhoneControl.OPEN_APP to casioHoldValue(hold))
@@ -1356,6 +1559,7 @@ class BridgeService : Service() {
         gadgetbridgeFeedback = ""
         lastGadgetbridgeGesture = null
         refreshGadgetbridgeInput()
+        if (!enabled) cancelDeviceAssignments("Gadgetbridge input turned off. Outcome unknown.", ShutterInput.GADGETBRIDGE)
         releaseDesktopIfUnused()
     }
 
@@ -1387,8 +1591,11 @@ class BridgeService : Service() {
         val routine = gadgetbridgeRoutine(gesture)
         lastGadgetbridgeGesture = gesture
         val input = "Gadgetbridge · ${gesture.label}"
+        val event = registeredDevices()[GadgetbridgeRegistration.ref]?.id?.let {
+            GadgetbridgeRegistration.input(it, gesture, receivedAtNanos)
+        } ?: return
         if (inputIdentificationActive) {
-            identifyInput(input, IdentifiedControl.Gadgetbridge(gesture))
+            identifyInput(input, IdentifiedControl.Gadgetbridge(gesture), event.trigger)
             return
         }
         val name = routine?.let(::routineName) ?: "No routine assigned"
@@ -1396,15 +1603,13 @@ class BridgeService : Service() {
             showLearnedInput(input, name, "")
             return
         }
-        val event = registeredDevices()[GadgetbridgeRegistration.ref]?.id?.let {
-            GadgetbridgeRegistration.input(it, gesture, receivedAtNanos)
-        } ?: return
         val assigned = deviceAssignment(event.trigger)
         if (assigned.isNotEmpty()) {
             runDeviceAssignment(event, assigned, ShutterInput.GADGETBRIDGE,
                 isCurrent = { lastGadgetbridgeGesture == gesture }) { results -> gadgetbridgeFeedback = "$input\n$results" }
             return
         }
+        assignmentRuns.remove(ShutterInput.GADGETBRIDGE)
         gadgetbridgeFeedback = if (routine == null) {
             "$input · $name"
         } else {
@@ -1486,6 +1691,7 @@ class BridgeService : Service() {
             shootingMode = ShootingMode.entries.firstOrNull {
                 take.isCustom && it.name == profilePrefs.getString("${prefix}_camera_mode", null)
             },
+            devicePlan = routineDevicePlan(take.id),
         )
     }
 
@@ -1513,8 +1719,13 @@ class BridgeService : Service() {
 
     internal fun routineDestinations(take: RoutineRef): String {
         val settings = takeMacroSettings(take)
-        return settings.order.filter(settings::includes).joinToString("\n") { routineStepPreview(settings, it) }
-            .ifBlank { "No steps assigned" }
+        val directory by lazy(::registeredDevices)
+        return settings.steps().joinToString("\n") { step ->
+            when (step) {
+                is RoutineStep.BuiltIn -> routineStepPreview(settings, RoutineStepKind.valueOf(step.slot))
+                is RoutineStep.DeviceAction -> DeviceAssignments.actionLabel(directory, step.action)
+            }
+        }.ifBlank { "No steps assigned" }
     }
 
     internal fun routineStepPreview(settings: TakeMacroSettings, step: RoutineStepKind): String {
@@ -1562,7 +1773,8 @@ class BridgeService : Service() {
     internal fun saveTakeMacroSettings(take: RoutineRef, settings: TakeMacroSettings): Boolean {
         val action = phoneActionKey(settings)
         val bindings = routineBindings()
-        if (action != null && action != phoneActionKey(takeMacroSettings(take)) && take.id in bindings.values &&
+        val previous = takeMacroSettings(take)
+        if (action != null && action != phoneActionKey(previous) && take.id in bindings.values &&
             routines.any { it.id != take.id && it.id in bindings.values && action == phoneActionKey(takeMacroSettings(it)) }) {
             remoteFeedback = "This phone action is already assigned to another input."
             return false
@@ -1570,6 +1782,21 @@ class BridgeService : Service() {
         if (!settings.hasActions) {
             remoteFeedback = "Add at least one action."
             return false
+        }
+        val deviceSteps = settings.deviceSteps
+        if (deviceSteps.size > RoutinePlan.MAX_DEVICE_STEPS) {
+            remoteFeedback = "There are too many device actions in this routine."
+            return false
+        }
+        val added = routineDeviceActions(take, settings) - routineDeviceActions(take, previous)
+        if (added.isNotEmpty()) {
+            val available = availableRoutineDeviceActions(take).flatMap { (device, actions) ->
+                actions.map { DeviceAction(device.id, it.id) }
+            }.toSet()
+            if (!available.containsAll(added)) {
+                remoteFeedback = "A device action is unavailable or already assigned to another input."
+                return false
+            }
         }
         val customIds = RoutineRef.customIds(profilePrefs.getString(RoutineRef.LIST_KEY, null))
         val isNew = take.isCustom && take.id !in customIds
@@ -1603,6 +1830,7 @@ class BridgeService : Service() {
             .putString("${prefix}_name", settings.name)
             .putString("${prefix}_condition", settings.condition.name)
             .putString("${prefix}_steps", settings.order.joinToString(",") { it.name })
+            .putString("${prefix}_${RoutinePlan.FIELD}", RoutinePlan.encode(settings.steps()))
             .putBoolean("${prefix}_camera_enabled", settings.cameraEnabled)
             .putString("${prefix}_camera_target", settings.cameraTarget)
             .putBoolean("${prefix}_ride_highlight", settings.rideHighlight)
@@ -1923,10 +2151,26 @@ class BridgeService : Service() {
     }
     private fun controllerMappings() = PadButton.entries.map { ControllerAssignmentSlot(it) } + controllerOverrides()
 
-    private val hasDesktopRoutines get() = routines.any { routineDesktopAction(it) != MediaMappingAction.UNASSIGNED }
+    private fun routineUsesDesktop(take: RoutineRef): Boolean {
+        if (routineDesktopAction(take) != MediaMappingAction.UNASSIGNED) return true
+        val actions = routineDeviceActions(take.id)
+        if (actions.isEmpty()) return false
+        val ref = MediaAssignmentRouting.computerRef(desktopAddress) ?: return false
+        val target = registeredDevices()[ref]?.id ?: return false
+        return actions.any { it.device == target }
+    }
+
+    private val hasDesktopRoutines get() = routines.any(::routineUsesDesktop)
+    private val registeredRoutinesUseAndroid get(): Boolean {
+        val actions = routines.flatMap { routineDeviceActions(it.id) }
+        if (actions.isEmpty()) return false
+        val target = registeredDevices()[MediaAssignmentRouting.phone.ref]?.id ?: return false
+        return actions.any { it.device == target }
+    }
+
     private fun registeredMediaMappingsUse(ref: DeviceRef?): Boolean {
         if (ref == null) return false
-        val assignments = registeredAssignments()
+        val assignments = registeredAssignmentEntries(includeDisabledInputs = false).values.flatten()
         if (assignments.isEmpty()) return false
         val device = registeredDevices()[ref]?.id ?: return false
         return assignments.any { it.device == device }
@@ -1940,9 +2184,8 @@ class BridgeService : Service() {
                 gamepadMediaTarget(button, device).resolve(remoteProfile) == PadMediaTarget.COMPUTER
         }
     private val desktopMappingsUseLink get() = directDesktopMappingsUseLink || hasDesktopRoutines &&
-        routineBindings(includePhoneButtons = true).any { (slot, routine) ->
-            (gadgetbridgeEnabled || !slot.startsWith("gadgetbridge_routine_")) &&
-                routineDesktopAction(RoutineRef(routine)) != MediaMappingAction.UNASSIGNED
+        routineBindings(includePhoneButtons = true, includeDisabledInputs = false).values.any { routine ->
+            routineUsesDesktop(RoutineRef(routine))
         }
 
     internal val remoteUsesDesktop get() = hasDesktopRoutines || directDesktopMappingsUseLink
@@ -1963,7 +2206,7 @@ class BridgeService : Service() {
         gadgetbridgeRoutine(gesture)?.let(::takeMacroSettings)?.phoneAction
             ?.let { it != MediaMappingAction.UNASSIGNED } == true
     }
-    internal val remoteUsesAndroid get() = remoteProfile.usesAndroid || sonyRoutinesUseAndroid ||
+    internal val remoteUsesAndroid get() = remoteProfile.usesAndroid || sonyRoutinesUseAndroid || registeredRoutinesUseAndroid ||
         registeredMediaMappingsUse(MediaAssignmentRouting.phone.ref) || casioShortUsesAndroid || gadgetbridgeUsesAndroid || controllerMappings().any { (button, device) ->
         when (val action = gamepadAction(button, device)) {
             PadAction.START_TAKE -> takeMacroSettings(TakeMacro.START.routine).phoneAction != MediaMappingAction.UNASSIGNED
@@ -2080,6 +2323,7 @@ class BridgeService : Service() {
         log("Gallery-only status check confirmed an awake idle camera; releasing status link")
     }
     private fun pauseRemoteInput() {
+        cancelDeviceAssignments("Camera session changed. Outcome unknown.")
         markGamepadCutover()
         takeMacros.cancel("Camera session changed. Press again when ready.")
         combined.clear()
@@ -2357,15 +2601,24 @@ class BridgeService : Service() {
 
     internal fun desktopComputers() = desktop.computers()
 
-    internal fun selectDesktopComputer(address: String) {
-        if (address == desktopAddress || !prepareRemoteChange()) return
-        val computer = desktopComputers().firstOrNull { it.address == address } ?: return
+    internal fun selectDesktopComputer(address: String): Boolean {
+        val target = MediaAssignmentRouting.computerRef(address)
+        if (target != null && target == MediaAssignmentRouting.computerRef(desktopAddress)) return true
+        val computer = desktopComputers().firstOrNull { target == MediaAssignmentRouting.computerRef(it.address) }
+        if (computer == null) {
+            remoteFeedback = if (hasPermissions()) "Pair the computer in Android Bluetooth settings before selecting it."
+                else "Allow Nearby devices access before selecting the computer."
+            return false
+        }
+        if (!prepareRemoteChange()) return false
+        savedComputers.reconcile(namedProfiles.computerSelections() + (computer.address to computer.name))
         desktopManualControls = false
         desktopResumeTarget = null
         desktop.stop()
-        profilePrefs.edit().putString("desktop_target", address).putString("desktop_target_name", computer.name)
+        profilePrefs.edit().putString("desktop_target", computer.address).putString("desktop_target_name", computer.name)
             .remove(PortableRemoteProfile.DESKTOP_REASSIGN).apply()
         refreshBridgeProfileNotification()
+        return true
     }
 
     private fun desktopAvailable(manualControls: Boolean = desktopManualControls) =
@@ -2609,6 +2862,7 @@ class BridgeService : Service() {
         return true
     }
     private fun rearmRemoteInput() {
+        cancelDeviceAssignments("Remote setup changed. Outcome unknown.")
         cutOverRemoteInput(SystemClock.elapsedRealtimeNanos())
         takeMacros.cancel("Remote or target connection changed. Press again when ready.")
     }
@@ -2668,7 +2922,10 @@ class BridgeService : Service() {
         coordinator.registeredSonyOutput = { key ->
             val event = sonyInput(key)
             val action = deviceAssignment(event.trigger)
-            if (action.isEmpty()) false else {
+            if (action.isEmpty()) {
+                assignmentRuns.remove(ShutterInput.SONY)
+                false
+            } else {
                 runDeviceAssignment(event, action, ShutterInput.SONY) { results -> remoteFeedback = results }
                 true
             }
@@ -2831,8 +3088,10 @@ class BridgeService : Service() {
             return
         }
         if (inputIdentificationActive) {
-            identifyInput("Sony grip · ${event.key.label()} · ${event.edge.name.lowercase()}",
-                if (event.edge == Edge.PRESS) IdentifiedControl.Grip(event.key) else null)
+            val trigger = sonyInput(event.key).trigger.takeUnless { it.device == LegacyDeviceRegistrations.legacyGrip }
+            val control = IdentifiedControl.Grip(event.key).takeIf { event.edge == Edge.PRESS }
+            val observed = identifyInput("Sony grip · ${event.key.label()} · ${event.edge.name.lowercase()}", control, trigger)
+            if (!observed) return
             coordinator.preview(event) { key, action, destination ->
                 if (identifiedControl == IdentifiedControl.Grip(key)) {
                     identifiedSonyAssignment = listOf(action, destination).filter(String::isNotBlank).joinToString("\n")
@@ -2971,10 +3230,12 @@ class BridgeService : Service() {
         keepAwakeForCountdown: Boolean = false,
         wakeAtScheduledTime: Boolean = false,
         sourceEvent: InputEvent? = null,
-        onFinished: (TargetDelivery) -> Unit = {},
+        executionOwner: Any? = null,
+        onFinished: (ActionReceipt) -> Unit = {},
     ): String? {
         if (findRoutine(take.id) == null) return "Choose a saved routine."
         val settings = takeMacroSettings(take)
+        if (settings.deviceSteps.any { it.action == null }) return "Reassign the device actions in this routine before running it."
         val cameraClient = routineDjiLink(settings.cameraTarget)
         val instaTarget = settings.cameraTarget?.takeIf { settings.cameraEnabled && it.isInsta360Target() }
         val instaOpenedAt = instaTarget?.takeIf { it == insta360.key }?.let { insta360.readyAtNanos }
@@ -3025,6 +3286,7 @@ class BridgeService : Service() {
         }
         if (!allowed()) return "${routineName(take)} skipped · ${settings.condition.label} required."
         if (!settings.hasActions) return "Add an action to this routine."
+        val directory by lazy(::registeredDevices)
         val mic = routineMic
         val computerAddress = desktopAddress
         val needsDesktop = settings.desktopAction != MediaMappingAction.UNASSIGNED
@@ -3040,6 +3302,10 @@ class BridgeService : Service() {
             } else null
             val needsCamera = settings.cameraEnabled || settings.condition == RoutineCondition.CAMERA_READY ||
                 recordingChange != null
+            val microphoneRefs = settings.deviceSteps.mapNotNull { step -> step.action?.device?.let(directory::ref) }
+                .filter { it.adapter == SavedOutputDevices.microphoneAdapter }
+            val needsMicrophone = settings.micPreset != RoutineMicPreset.NONE || microphoneRefs.isNotEmpty()
+            val selectedMicrophone = mic?.identity?.let(SavedOutputDevices::receiverRef)
             fun unavailable(): String? {
                 if (needsCamera) {
                     (instaUnavailable() ?: sonyUnavailable())?.let { return it }
@@ -3061,9 +3327,9 @@ class BridgeService : Service() {
                     settings.usesObs && (obsAddress == null || obsPermissionRequired) -> "OBS is unavailable."
                     settings.micPreset != RoutineMicPreset.NONE && micNeedsReassignment(settings, mic) ->
                         "Reassign the USB microphone in this routine."
-                    settings.micPreset != RoutineMicPreset.NONE &&
-                        (mic == null || mic !== routineMic || micUsb?.available(mic.device) != true) ->
-                        "Read your USB receiver in Devices before arming this routine."
+                    needsMicrophone && (mic == null || mic !== routineMic || micUsb?.available(mic.device) != true ||
+                        microphoneRefs.any { it != selectedMicrophone }) ->
+                        "Read the assigned USB receiver in Devices before arming this routine."
                     else -> null
                 }
             }
@@ -3071,7 +3337,7 @@ class BridgeService : Service() {
             TakeMacroRunner.Trigger(
                 SystemClock.elapsedRealtime() + delayMs, description, recordingChange,
                 requiresCamera = needsCamera,
-                requiresMicrophone = settings.micPreset != RoutineMicPreset.NONE,
+                requiresMicrophone = needsMicrophone,
                 cameraLink = when {
                     instaTarget != null || sonyTarget != null -> RoutineCameraLink.WIFI
                     cameraClient === dji -> RoutineCameraLink.PRIMARY
@@ -3087,20 +3353,14 @@ class BridgeService : Service() {
             DeviceId("software:routines"), ControlId(take.id), receivedAtNanos ?: SystemClock.elapsedRealtimeNanos(),
         )
         val camera = if (instaTarget != null) {
-            var dispatched = false
-            TakeMacroRunner.Step("Insta360 X4", settings.camera, cancel = {
-                if (dispatched) insta360.cancel()
-            }) { deadline, finish ->
+            var cancelCapture: (() -> Unit)? = null
+            TakeMacroRunner.Step("Insta360 X4", settings.camera, cancel = { cancelCapture?.invoke() },
+                observesCompletion = true) { deadline, finish ->
                 val blocked = shutterInput?.takeIf { settings.cameraPhoto }?.let(::shutterBlock) ?: instaUnavailable()
                 when {
                     blocked != null -> finish(TargetDelivery.failed(blocked))
                     insta360.busy -> finish(TargetDelivery.failed("The Insta360 X4 is busy."))
                     else -> {
-                        dispatched = true
-                        val delivered: (TargetDelivery) -> Unit = {
-                            dispatched = false
-                            finish(it)
-                        }
                         val preset = settings.x4Preset
                         val mode = settings.shootingMode
                         val operation = when {
@@ -3112,13 +3372,13 @@ class BridgeService : Service() {
                         }
                         routeWifiCamera(routineInput(), WifiCameraKind.INSTA360, instaTarget, operation,
                             execute = { receipt ->
-                                when {
+                                cancelCapture = when {
                                     preset != null -> insta360.applyPreset(instaTarget, preset, deadline, receipt)
                                     mode != null -> insta360.selectMode(instaTarget, mode, deadline, receipt)
                                     else -> insta360.capture(instaTarget, settings.cameraPhoto, settings.recording, deadline, receipt)
                                 }
                             },
-                            onReceipt = delivered,
+                            onReceipt = finish,
                         )
                     }
                 }
@@ -3133,7 +3393,7 @@ class BridgeService : Service() {
                 else {
                     val capture = checkNotNull(sonyCapture)
                     routeWifiCamera(routineInput(), WifiCameraKind.SONY, sonyTarget, CameraOperation.from(capture),
-                        execute = { receipt -> sonyWifi.captureRoutine(sonyTarget, capture, cameraWrite, deadline, receipt) },
+                        execute = { receipt -> sonyWifi.captureOwned(sonyTarget, capture, false, cameraWrite, deadline, receipt) },
                         onReceipt = finish,
                     )
                 }
@@ -3150,7 +3410,8 @@ class BridgeService : Service() {
                     else cameraSession?.prepareRoutineRecording(settings.recording)
             }
             val shutterBlocked = shutterInput?.takeIf { settings.cameraPhoto }?.let(::shutterBlock)
-            TakeMacroRunner.Step("Camera", settings.camera, cancel = { cameraClient?.discardUnsentAction(cameraWrite) }) { deadlineMs, finish ->
+            TakeMacroRunner.Step("Camera", settings.camera, cancel = { cameraClient?.discardUnsentAction(cameraWrite) },
+                observesCompletion = settings.shootingMode != null || !settings.cameraPhoto) { deadlineMs, finish ->
                 if (shutterBlocked != null) {
                     finish(TargetDelivery.failed(shutterBlocked))
                 } else if (cameraClient == null || send == null) {
@@ -3180,17 +3441,20 @@ class BridgeService : Service() {
             }
         } else null
         val obs = if (settings.obsRecording) {
-            TakeMacroRunner.Step("OBS", settings.obs, cancel = { obsOutput.cancel() }) { deadlineMs, finish ->
+            var cancelObs: (() -> Unit)? = null
+            TakeMacroRunner.Step("OBS", settings.obs, cancel = { cancelObs?.invoke() },
+                observesCompletion = true) { deadlineMs, finish ->
                 if (settings.obsNeedsAssignment) {
                     finish(TargetDelivery.failed("Reassign the OBS connection in this routine."))
                 } else {
-                    sendObs(ObsAction.Recording(settings.recording), deadlineMs, complete = finish)
+                    cancelObs = sendObs(ObsAction.Recording(settings.recording), deadlineMs, complete = finish)
                 }
             }
         } else null
         val ride = if (settings.rideHighlight) {
             val marker = RideSessionService.prepare(SessionAction.ADD_HIGHLIGHT, rideHighlightAtNanos)
-            TakeMacroRunner.Step("Ride highlight", settings.ride, cancel = marker::cancel, send = marker::send)
+            TakeMacroRunner.Step("Ride highlight", settings.ride, cancel = marker::cancel,
+                observesCompletion = true, send = marker::send)
         } else null
         val microphone = microphoneStep(settings, mic)
         val tasker = if (settings.taskerEnabled) {
@@ -3200,7 +3464,8 @@ class BridgeService : Service() {
         } else null
         val wake = if (settings.wakeEnabled) wakeStep(settings) else null
         val phoneControl = settings.phoneControl?.let { command ->
-            TakeMacroRunner.Step(phoneControlLabel(settings), settings.phoneControlPolicy) { _, finish ->
+            TakeMacroRunner.Step(phoneControlLabel(settings), settings.phoneControlPolicy,
+                observesCompletion = command == PhoneControl.DND_OFF) { _, finish ->
                 val result = if (command == PhoneControl.OPEN_APP) {
                     settings.shortcutApp?.let { cnctShortcuts.openApp(it, cnctMainActivityVisible) }
                         ?: TargetDelivery.failed("Reassign the installed app for this shortcut.")
@@ -3209,20 +3474,20 @@ class BridgeService : Service() {
                 finish(result)
             }
         }
-        val steps = settings.order.mapNotNull { step ->
+        val configured = mapOf(
+            RoutineStepKind.CAMERA to camera, RoutineStepKind.PHONE to phone, RoutineStepKind.DESKTOP to computer,
+            RoutineStepKind.OBS to obs, RoutineStepKind.RIDE to ride, RoutineStepKind.MIC to microphone,
+            RoutineStepKind.TASKER to tasker, RoutineStepKind.WAKE to wake, RoutineStepKind.PHONE_CONTROL to phoneControl,
+        )
+        val planned = settings.steps()
+        val event = routineInput()
+        val steps = planned.mapNotNull { step ->
             when (step) {
-                RoutineStepKind.CAMERA -> camera
-                RoutineStepKind.PHONE -> phone
-                RoutineStepKind.DESKTOP -> computer
-                RoutineStepKind.OBS -> obs
-                RoutineStepKind.RIDE -> ride
-                RoutineStepKind.MIC -> microphone
-                RoutineStepKind.TASKER -> tasker
-                RoutineStepKind.WAKE -> wake
-                RoutineStepKind.PHONE_CONTROL -> phoneControl
+                is RoutineStep.BuiltIn -> configured[RoutineStepKind.valueOf(step.slot)]
+                is RoutineStep.DeviceAction -> prepareRoutineDeviceStep(directory, step, event, shutterInput)
             }
         }
-        val started = takeMacros.start(routineName(take), steps, trigger, onFinished) {
+        val started = takeMacros.start(routineName(take), steps, trigger, executionOwner, onFinished) {
             if (confirmMapping) playMappingSound()
         }
         if (!started) return "A routine is already running."
@@ -3245,6 +3510,43 @@ class BridgeService : Service() {
         gamepadMacro = gamepad
         remoteFeedback = ""
         return null
+    }
+
+    private fun prepareRoutineDeviceStep(
+        directory: DeviceDirectory, step: RoutineStep.DeviceAction, input: InputEvent, shutterInput: ShutterInput?,
+    ): TakeMacroRunner.Step {
+        val action = checkNotNull(step.action)
+        val device = directory.find(action.device)
+        val isMicrophone = device?.adapter == SavedOutputDevices.microphoneAdapter
+        val selectedMicrophone = routineMic.takeIf { isMicrophone }
+        val media = MediaAssignmentRouting.mapping(action.id)
+        val prepared = when {
+            media == null -> null
+            device?.adapter == MediaEndpointKind.PHONE.adapter -> {
+                val player = if (media == MediaMappingAction.LIKE_TRACK) SPOTIFY_PACKAGE else mediaTarget
+                mediaOutput.prepareRoutineAction(player, media)
+            }
+            device?.adapter == MediaEndpointKind.COMPUTER.adapter ->
+                desktop.prepareRoutineAction(directory.ref(action.device)?.localId, media)
+            else -> null
+        }
+        var execution: AssignmentExecution? = null
+        return TakeMacroRunner.Step.withReceipt(DeviceAssignments.actionLabel(directory, action), step.policy,
+            cancel = { execution?.cancel("Device action interrupted. Outcome unknown.") },
+            kind = RoutineStepKind.MIC.takeIf { isMicrophone }) { deadline, finish ->
+            if (isMicrophone && selectedMicrophone !== routineMic) {
+                val failure = TargetDelivery.failed("USB microphone connection changed. Read the receiver and run the routine again.")
+                finish(ActionReceipt(failure))
+                return@withReceipt
+            }
+            val dispatch = AssignmentExecution(listOf(action), SystemClock::elapsedRealtime,
+                timeoutMs = { (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0) }) { update ->
+                finish(update.receipt)
+            }
+            execution = dispatch
+            dispatchDeviceActions(registeredDevices(), input, listOf(action),
+                DeviceActionOrigin(shutterInput, fromRoutine = true, preparedMedia = prepared), dispatch)
+        }
     }
 
     private fun wakeStep(settings: TakeMacroSettings): TakeMacroRunner.Step {
@@ -3350,9 +3652,10 @@ class BridgeService : Service() {
         log(combinedFeedback.replace("\n", " | "))
     }
 
-    internal var inputIdentificationActive = false
-        private set
-    private val identifiedInputs = ArrayDeque<String>()
+    private val controlTest = ControlTest<IdentifiedControl>()
+    internal val inputIdentificationActive get() = controlTest.listening
+    internal val inputIdentificationTarget get() = controlTest.target
+    internal val inputIdentificationFeedback get() = controlTest.feedback
     internal sealed interface IdentifiedControl {
         val label: String
 
@@ -3373,8 +3676,8 @@ class BridgeService : Service() {
         }
     }
 
-    internal var identifiedControl: IdentifiedControl? = null
-        private set
+    internal val identifiedControl get() = controlTest.selection?.control
+    internal val identifiedTrigger get() = controlTest.selection?.trigger
     internal var identifiedSonyAssignment: String? = null
         private set
     internal var identifiedSonyBank: RockerMode? = null
@@ -3385,38 +3688,46 @@ class BridgeService : Service() {
         identifiedSonyBank = null
     }
 
-    private var identifiedInputCount = 0
-    internal val inputIdentificationFeedback get() = identifiedInputs.joinToString("\n")
-
     private fun resetInputIdentificationResults() {
-        identifiedInputs.clear()
-        identifiedControl = null
+        controlTest.reset()
         clearIdentifiedSonyRoute()
-        identifiedInputCount = 0
     }
 
-    internal fun startInputIdentification(): Boolean {
+    internal fun startInputIdentification(device: DeviceId? = null): Boolean {
+        if (device != null) {
+            val input = registeredDevices().find(device)
+            if (input?.enabled != true || input.capabilities.controls.isEmpty()) {
+                remoteFeedback = "Open the input in Devices to reconnect or turn it on."
+                return false
+            }
+        }
         if (!prepareRemoteChange()) return false
-        inputIdentificationActive = true
+        controlTest.start(device)
+        clearIdentifiedSonyRoute()
         refreshBridgeProfileNotification()
         return true
     }
 
-    internal fun stopInputIdentification() {
-        if (!inputIdentificationActive) return
-        inputIdentificationActive = false
+    internal fun stopInputIdentification(clearResults: Boolean = false) {
+        val listening = inputIdentificationActive
+        controlTest.stop(clearResults)
+        if (clearResults) clearIdentifiedSonyRoute()
+        if (!listening) return
         rearmRemoteInput()
         refreshBridgeProfileNotification()
     }
 
-    private fun identifyInput(detail: String, control: IdentifiedControl? = null) {
-        val label = detail.filterNot(Char::isISOControl).take(160)
-        if (control != null) {
-            identifiedControl = control
-            clearIdentifiedSonyRoute()
-        }
-        identifiedInputs.addFirst("${++identifiedInputCount}. $label")
-        if (identifiedInputs.size > 6) identifiedInputs.removeLast()
+    private fun identifyInput(
+        detail: String, control: IdentifiedControl? = null, trigger: Trigger? = null, source: DeviceId? = trigger?.device,
+    ): Boolean {
+        val selected = control?.takeIf {
+            trigger == null || registeredDevices().find(trigger.device)?.let { device ->
+                DeviceAssignments.control(device, trigger)
+            } != null
+        }?.let { ControlTest.Selection(it, trigger) }
+        val observed = controlTest.observe(detail, source, selected)
+        if (observed && selected != null) clearIdentifiedSonyRoute()
+        return observed
     }
 
     internal var learningFeedback = ""; private set
@@ -3500,7 +3811,8 @@ class BridgeService : Service() {
         val routine = (if (slot != null) casioHoldRoutine(slot) else casioShortRoutine) ?: return false
         val settings = takeMacroSettings(routine)
         return settings.condition in setOf(RoutineCondition.ALWAYS, RoutineCondition.RIDE_ACTIVE) &&
-            settings.rideHighlight && settings.order.none { it != RoutineStepKind.RIDE && settings.includes(it) }
+            settings.rideHighlight && settings.deviceSteps.isEmpty() &&
+            settings.order.none { it != RoutineStepKind.RIDE && settings.includes(it) }
     }
 
     private fun acceptCasioGesture(button: WatchButton, receivedAtNanos: Long) {
@@ -3521,7 +3833,8 @@ class BridgeService : Service() {
                 WatchButton.LOWER_RIGHT -> IdentifiedControl.Watch.SHORT_PRESS
                 else -> null
             }
-            identifyInput(gesture?.label ?: "Casio watch · ${button.name}", gesture)
+            val trigger = casioInput(button, receivedAtNanos).trigger.takeUnless { it.device == LegacyDeviceRegistrations.legacyWatch }
+            identifyInput(gesture?.label ?: "Casio watch · ${button.name}", gesture, trigger)
             return
         }
         if (learningRemote) {
@@ -3744,7 +4057,7 @@ class BridgeService : Service() {
         if (target.isInsta360Target()) {
             return casioCameraResult(input, { "Waiting for Insta360 X4…" }) { finish ->
                 dispatchInsta360(target, gripExplicitCapture(action, modeAware), action.shootingMode(),
-                    casioInput(button, receivedAtNanos), ShutterInput.CASIO, finish)
+                    casioInput(button, receivedAtNanos), ShutterInput.CASIO, finish = finish)
             }
         }
         if (target.startsWith(SONY_CAMERA_PREFIX)) {
@@ -3841,36 +4154,49 @@ class BridgeService : Service() {
         val receipt = BridgeStartup.captureServiceReceipt(intent?.action,
             intent?.securityExtra(BridgeStartup.EXTRA_ACTIVATION_ORIGIN),startId,flags,active)
         startupLog(receipt.line())
+        val discoveredCamera = (intent?.securityExtra(EXTRA_DISCOVERED_CAMERA) as? String)?.takeIf {
+            receipt.claimedOrigin == BridgeStartup.ClaimedOrigin.UI_USER_ACTIVATION && !receipt.redelivery && !receipt.retry
+        }
+        val confirmCameraAgain = intent?.securityExtra(EXTRA_CONFIRM_CAMERA_AGAIN) == true
+        fun connectSelectedCamera(address: String) {
+            cameraSetupError = connectDiscoveredCamera(address, confirmCameraAgain)
+            cameraSetupError?.let(::log)
+        }
         when(receipt.action) {
             BridgeStartup.CommandAction.STOP -> if (active) stopBridge() else if (!galleryOnly) stopSelf(startId)
-            BridgeStartup.CommandAction.START -> if(!galleryOnly) BridgeStartup.startService(
-                active = active,
-                hasPermissions = ::hasPermissions,
-                bluetoothEnabled = { bluetoothEnabled },
-                promoteForeground = {
-                    promoteCameraForeground()
-                },
-                startBluetooth = {
-                    val savedSonyName = getSharedPreferences("interface", MODE_PRIVATE).getBoolean("sony_name", false)
-                    useSonyName = intent?.getBooleanExtra("sonyName", savedSonyName) ?: savedSonyName
-                    active = true
-                    sony.start(useSonyName)
-                    refreshGadgetbridgeInput()
-                    scheduleBridgeTick()
-                    updateBridgeControls()
-                    log("Bridge started; incoming Sony and outgoing DJI roles independent")
-                    casioWatchAddress?.let(casio::start)
-                    if ((remoteProfile.usesCamera || casioWatchAddress != null) && dji.autoConnectSaved && dji.savedCamera != null) {
-                        log("Reconnecting saved camera; no button commands will be replayed")
-                        safely { dji.connectSaved() }
-                    }
-                },
-                failed = { error ->
-                    log("Start failed (${error.javaClass.simpleName}): ${error.message}")
-                    stopBridge()
-                    BridgeControls.invalidateIdleNotification(this)
-                },
-            )
+            BridgeStartup.CommandAction.START -> if (!galleryOnly) {
+                if (active && discoveredCamera != null) connectSelectedCamera(discoveredCamera)
+                else BridgeStartup.startService(
+                    active = active,
+                    hasPermissions = ::hasPermissions,
+                    bluetoothEnabled = { bluetoothEnabled },
+                    promoteForeground = {
+                        promoteCameraForeground()
+                    },
+                    startBluetooth = {
+                        val savedSonyName = getSharedPreferences("interface", MODE_PRIVATE).getBoolean("sony_name", false)
+                        useSonyName = intent?.getBooleanExtra("sonyName", savedSonyName) ?: savedSonyName
+                        active = true
+                        sony.start(useSonyName)
+                        refreshGadgetbridgeInput()
+                        scheduleBridgeTick()
+                        updateBridgeControls()
+                        log("Bridge started; incoming Sony and outgoing DJI roles independent")
+                        casioWatchAddress?.let(casio::start)
+                        if (discoveredCamera != null) {
+                            connectSelectedCamera(discoveredCamera)
+                        } else if ((remoteProfile.usesCamera || casioWatchAddress != null) && dji.autoConnectSaved && dji.savedCamera != null) {
+                            log("Reconnecting saved camera; no button commands will be replayed")
+                            safely { dji.connectSaved() }
+                        }
+                    },
+                    failed = { error ->
+                        log("Start failed (${error.javaClass.simpleName}): ${error.message}")
+                        stopBridge()
+                        BridgeControls.invalidateIdleNotification(this)
+                    },
+                )
+            }
             else -> if (!active) stopSelf(startId)
         }
         return START_NOT_STICKY
@@ -4000,10 +4326,14 @@ class BridgeService : Service() {
         dji.connectSaved()
     }
     fun forgetSavedCamera() = bridgeCameraAction { dji.forgetSavedCamera() }
-    fun stopScan() = safely { dji.stopScan() }
-    fun scan() = bridgeCameraAction { check(active) { "Start Bridge first" }; dji.scan() }
-    internal fun connect(index: Int, forcePair: Boolean): String? =
-        chooseCamera(dji.cameras.getOrNull(index)?.device?.address) { dji.connect(index, forcePair) }
+    internal fun discoverDjiCameras(): DjiCameraClient.Discovery {
+        check(!galleryOnly && cameraOwnership.bridgeActionsAllowed) { "Close the camera test or Gallery before scanning." }
+        cameraSetupError = null
+        return dji.discover()
+    }
+
+    internal fun connectDiscoveredCamera(address: String, forcePair: Boolean): String? =
+        chooseCamera(address) { dji.connectDiscovered(address, forcePair) }
     fun disconnectDji() = bridgeCameraAction { rearmRemoteInput(); dji.disconnect() }
     internal fun refreshSonyReconnect() = safely {
         check(active && remoteActionsArmed) { "Start the bridge and finish pairing first." }
@@ -4047,6 +4377,7 @@ class BridgeService : Service() {
     fun stopBridge() {
         desktopManualControls = false
         desktopResumeTarget = null
+        cancelDeviceAssignments("Bridge stopped. Outcome unknown.")
         takeMacros.cancel("Bridge stopped.")
         releaseRoutineWakeLock()
         stopInputIdentification()
@@ -4097,7 +4428,10 @@ class BridgeService : Service() {
                     if (active) secondaryCamera?.tick()
                     if (active && !remoteActionsArmed) finishSonyPairingWhenReady()
                     if (active && remoteUsesAndroid && cameraOwnership.bridgeActionsAllowed) refreshMediaAccess()
-                    if (active && cameraOwnership.bridgeActionsAllowed) takeMacros.tick()
+                    if (active && cameraOwnership.bridgeActionsAllowed) {
+                        takeMacros.tick()
+                        for (execution in activeAssignments.keys.toList()) execution.expire()
+                    }
                     galleryCheck?.let { check ->
                         val outcome = GalleryPreflight.evaluate(cameraEvidence(),dji.session.profile?.id,dji.hasOpenGatt,
                             SystemClock.elapsedRealtime(),check.deadline)
@@ -4122,7 +4456,7 @@ class BridgeService : Service() {
             }
             if (active) {
                 val hasTimedWork = dji.hasOpenGatt || dji.waking || secondaryCamera?.hasOpenGatt == true ||
-                    !remoteActionsArmed || takeMacros.armed || takeMacros.executing ||
+                    !remoteActionsArmed || takeMacros.armed || takeMacros.executing || activeAssignments.isNotEmpty() ||
                     galleryCheck != null || restoringGalleryLease != null
                 scheduleBridgeTick(if (hasTimedWork) 250L else 1_000L)
             }

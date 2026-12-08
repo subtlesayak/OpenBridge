@@ -2,12 +2,44 @@ package app.gripbridge.remote
 
 import android.content.SharedPreferences
 import app.gripbridge.core.TakeMacro
+import app.gripbridge.core.MacroStepPolicy
+import app.gripbridge.core.RoutineStepKind
 import app.gripbridge.core.assignableRemoteKeys
+import app.gripbridge.interop.Action
+import app.gripbridge.interop.ActionId
+import app.gripbridge.interop.DeviceId
+import app.gripbridge.interop.RoutinePlan
+import app.gripbridge.interop.RoutineStep
 import java.lang.reflect.Proxy
 import org.junit.Assert.*
 import org.junit.Test
 
 class NamedRemoteProfilesTest {
+    @Test fun routineCopyKeepsLocalBindingsAndPortableExportKeepsOnlyReassignmentSteps() {
+        val key = "take_START_${RoutinePlan.FIELD}"
+        val action = RoutineStep.DeviceAction(Action(DeviceId("private-local-device"), ActionId("private-local-action")),
+            MacroStepPolicy(11, continueOnFailure = true))
+        val steps = listOf(action, RoutineStep.BuiltIn("CAMERA"))
+        val stored = checkNotNull(RoutinePlan.encode(steps))
+        val defaults = preferences()
+        defaults.edit().putString(key, stored).putBoolean("take_START_camera_enabled", true).commit()
+        val copies = mutableMapOf<String, SharedPreferences>()
+        val profiles = NamedRemoteProfiles(preferences(), defaults) { id -> copies.getOrPut(id, ::preferences) }
+
+        assertTrue(profiles.createCopy("Routine copy"))
+        assertEquals(stored, profiles.settings.getString(key, null))
+        val exported = profiles.exportActive()
+        val text = exported.decodeToString()
+        assertTrue(text.contains("format=opengrip-profile-22"))
+        assertFalse(text.contains("private-local-device"))
+        assertFalse(text.contains("private-local-action"))
+        val imported = checkNotNull(profiles.importProfile(PortableRemoteProfile.decode(exported.inputStream())))
+        assertTrue(profiles.select(imported))
+        assertEquals(true, profiles.settings.all["take_START_camera_enabled"])
+        assertEquals(listOf(action.copy(action = null), RoutineStep.BuiltIn("CAMERA")),
+            RoutinePlan.read(profiles.settings.getString(key, null), RoutineStepKind.slots))
+    }
+
     @Test fun interchangeableHoldsRoundTripAndRemovePrivateShortcutValues() {
         val settings = mapOf(
             "casio_cnct_action" to "NEXT_PROFILE",

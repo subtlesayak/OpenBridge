@@ -23,15 +23,19 @@ internal object LegacyDeviceRegistrations {
     private fun bluetoothRef(adapter: AdapterId, address: String?) =
         address?.takeIf(String::isNotBlank)?.let { DeviceRef(adapter, it.uppercase(Locale.ROOT)) }
 
-    private val gripCapabilities = DeviceCapabilities(controls = assignableRemoteKeys.map { key ->
-        Control(ControlId(key.name), key.label(), setOf(Gesture.ACTIVATE))
-    })
+    private val gripCapabilities = DeviceCapabilities(
+        controls = assignableRemoteKeys.map { key -> Control(ControlId(key.name), key.label(), setOf(Gesture.ACTIVATE)) },
+        inputDelivery = InputDelivery.BRIDGE_RUNNING,
+    )
 
-    private val watchCapabilities = DeviceCapabilities(controls = listOf(
-        WatchButton.LOWER_RIGHT to "Lower-right short press",
-        WatchButton.LOWER_LEFT to "CNCT hold",
-        WatchButton.FIND_PHONE to "FIND hold",
-    ).map { (button, label) -> Control(ControlId(button.name), label, setOf(Gesture.ACTIVATE)) })
+    private val watchCapabilities = DeviceCapabilities(
+        controls = listOf(
+            WatchButton.LOWER_RIGHT to "Lower-right short press",
+            WatchButton.LOWER_LEFT to "CNCT hold",
+            WatchButton.FIND_PHONE to "FIND hold",
+        ).map { (button, label) -> Control(ControlId(button.name), label, setOf(Gesture.ACTIVATE)) },
+        inputDelivery = InputDelivery.BRIDGE_RUNNING,
+    )
 
     fun snapshot(gripAddress: String?, watchAddress: String?, cameras: List<CameraBookmark>): List<DeviceRegistration> =
         buildList {
