@@ -35,7 +35,7 @@ internal fun RemoteProfile.label() = when (this) {
     RemoteProfile.COMBINED -> "Combined actions"
 }
 
-internal fun RemoteProfile.casioFindTarget(): RemoteProfile = when (this) {
+internal fun RemoteProfile.nextControlTarget(): RemoteProfile = when (this) {
     RemoteProfile.CAMERA -> RemoteProfile.ANDROID_MEDIA
     RemoteProfile.ANDROID_MEDIA -> RemoteProfile.DESKTOP_MEDIA
     RemoteProfile.DESKTOP_MEDIA, RemoteProfile.COMBINED -> RemoteProfile.CAMERA

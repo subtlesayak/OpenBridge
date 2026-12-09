@@ -27,27 +27,55 @@ import app.gripbridge.MainActivity
 import app.gripbridge.NativeChecks
 import app.gripbridge.ble.DjiCameraClient
 import app.gripbridge.core.BridgeStartup
+import app.gripbridge.core.CasioCnctAction
+import app.gripbridge.core.CasioShortAction
+import app.gripbridge.core.CombinedActions
 import app.gripbridge.core.DjiProtocol
 import app.gripbridge.core.DjiSession
 import app.gripbridge.core.MediaMappingAction
 import app.gripbridge.core.PadAction
 import app.gripbridge.core.PadButton
 import app.gripbridge.core.PadMediaTarget
+import app.gripbridge.core.PhoneControl
 import app.gripbridge.core.Recording
 import app.gripbridge.core.RemoteProfile
+import app.gripbridge.core.RoutineRef
+import app.gripbridge.core.SonyKey
 import app.gripbridge.core.TakeMacro
 import app.gripbridge.core.TakeMacroSettings
+import app.gripbridge.core.TargetDelivery
+import app.gripbridge.interop.Action
+import app.gripbridge.interop.ActionStatus
+import app.gripbridge.interop.AndroidPhoneDevice
+import app.gripbridge.interop.ControlId
+import app.gripbridge.interop.LegacyDeviceRegistrations
+import app.gripbridge.interop.InputEvent
+import app.gripbridge.interop.MediaAssignmentRouting
+import app.gripbridge.interop.ProfileAction
+import app.gripbridge.interop.RoutineAssignmentRouting
+import app.gripbridge.interop.RoutineStartControl
+import app.gripbridge.interop.RoutineStep
+import app.gripbridge.interop.RoutineStepPolicy
+import app.gripbridge.interop.Trigger
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import org.avmedia.gshockapi.io.IO.WatchButton
 import org.junit.Test
 
 /** Uses a synthetic media session and audio file only on a disposable emulator. */
 class MappingSoundProbe {
     private val runner = NativeChecks.instance
+    private val sonyPacket = BridgeService::class.java.getDeclaredMethod("acceptRemotePacket", ByteArray::class.java, Long::class.javaPrimitiveType)
+        .apply { isAccessible = true }
+    private val casioAdvertisement = BridgeService::class.java.getDeclaredMethod("prepareCasioPhoneActions", Long::class.javaPrimitiveType)
+        .apply { isAccessible = true }
+    private val casioGesture = BridgeService::class.java.getDeclaredMethod("acceptCasioGesture", WatchButton::class.java, Long::class.javaPrimitiveType)
+        .apply { isAccessible = true }
 
     @Test fun acceptedMappedCommandStartsNotificationAudio() {
         val app = runner.targetContext
@@ -138,6 +166,11 @@ class MappingSoundProbe {
             check(media.poll(4, TimeUnit.SECONDS) != null)
             check(playback.poll(4, TimeUnit.SECONDS) != null) { "Android never started notification audio." }
             check(bridge.gamepadFeedback.contains("Sent")) { bridge.gamepadFeedback }
+            runner.runOnMainSync {
+                val phone = checkNotNull(bridge.registeredDevices()[MediaAssignmentRouting.phone.ref]).id
+                val result = checkNotNull(bridge.latestAssignment).outputs.single()
+                check(result.action.device == phone && result.receipt?.status == ActionStatus.SENT)
+            }
 
             prefs.edit().putBoolean(MAPPING_SOUND_ENABLED, false).apply()
             SystemClock.sleep(1_250)
@@ -176,12 +209,23 @@ class MappingSoundProbe {
             check(seekPositions.poll(4, TimeUnit.SECONDS) == 5_000L)
             check(seekPositions.poll(250, TimeUnit.MILLISECONDS) == null)
 
+            advertise(PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+            verifySavedPlayback(bridge, app, session, media)
+            verifyCombinedMedia(bridge, app.packageName, session, media)
+
             val routine = TakeMacro.START.routine
+            fun checkRoutineResult(control: RoutineStartControl, status: ActionStatus?) {
+                val run = checkNotNull(bridge.latestAssignment)
+                val output = run.outputs.single()
+                check(run.input.trigger.control == control.id && run.control?.label == control.label)
+                check(output.action.id == RoutineAssignmentRouting.actionId(routine.id) && output.receipt?.status == status)
+            }
             runner.runOnMainSync {
                 check(bridge.saveTakeMacroSettings(routine, TakeMacroSettings(cameraEnabled = false,
                     phoneAction = MediaMappingAction.PREVIOUS_TRACK, phonePlayer = app.packageName)))
                 bridge.runTakeMacroFromUi(routine, delayMs = 2_000, description = "Test countdown")
                 check(bridge.takeMacroFeedback.contains("Armed")) { bridge.takeMacroFeedback }
+                checkRoutineResult(RoutineStartControl.SCHEDULE, null)
             }
             session.isActive = false
             val replacement = MediaSession(app, "Replacement routine player")
@@ -193,12 +237,14 @@ class MappingSoundProbe {
                     .setState(PlaybackState.STATE_PAUSED, 0L, 0f).build())
                 replacement.isActive = true
                 waitFor { bridge.takeMacroFeedback.contains("selected player session is unavailable") }
+                runner.runOnMainSync { checkRoutineResult(RoutineStartControl.SCHEDULE, ActionStatus.FAILED) }
                 check(media.isEmpty())
                 val output = AndroidMediaOutput(app)
                 val stale = output.prepareRoutineAction(app.packageName, MediaMappingAction.PREVIOUS_TRACK, session.sessionToken)
                 check(stale().detail.contains("session changed") && media.isEmpty())
                 runner.runOnMainSync { bridge.runTakeMacroFromUi(routine) }
                 check(media.poll(4, TimeUnit.SECONDS) != null) { bridge.takeMacroFeedback }
+                runner.runOnMainSync { checkRoutineResult(RoutineStartControl.RUN_NOW, ActionStatus.SENT) }
 
                 fun routineWakeHeld(): Boolean {
                     val response = runner.uiAutomation.executeShellCommand("dumpsys power")
@@ -224,6 +270,7 @@ class MappingSoundProbe {
                 check(routineWakeHeld())
                 runner.runOnMainSync { bridge.cancelArmedRoutine() }
                 check(!routineWakeHeld())
+                runner.runOnMainSync { checkRoutineResult(RoutineStartControl.SCHEDULE, ActionStatus.FAILED) }
 
                 runner.runOnMainSync {
                     bridge.runTakeMacroFromUi(routine, delayMs = 30_000, description = "Scheduled fixture")
@@ -246,7 +293,9 @@ class MappingSoundProbe {
                 runner.runOnMainSync {
                     bridge.runTakeMacroFromUi(routine, delayMs = 3_000, description = "Screen-off countdown",
                         keepAwakeForCountdown = true)
+                    bridge.stopGamepadInput()
                     check(bridge.routineArmed)
+                    checkRoutineResult(RoutineStartControl.SCHEDULE, null)
                 }
                 try {
                     runner.uiAutomation.executeShellCommand("input keyevent KEYCODE_SLEEP").close()
@@ -279,6 +328,7 @@ class MappingSoundProbe {
                     check(media.poll(9, TimeUnit.SECONDS) != null) { bridge.takeMacroFeedback }
                     check(!power.isInteractive && !routineWakeHeld())
                     check(media.poll(250, TimeUnit.MILLISECONDS) == null)
+                    runner.runOnMainSync { checkRoutineResult(RoutineStartControl.SCHEDULE, ActionStatus.SENT) }
                 } finally {
                     runner.uiAutomation.executeShellCommand("input keyevent KEYCODE_WAKEUP").close()
                 }
@@ -310,6 +360,7 @@ class MappingSoundProbe {
                         status(recording = false)
                         bridge.runTakeMacroFromUi(routine, recordingTarget = Recording.RECORDING)
                         check(bridge.routineArmed) { bridge.takeMacroFeedback }
+                        checkRoutineResult(RoutineStartControl.CAMERA_RECORDING, null)
                         bridgeHandler.removeCallbacks(periodicTick)
                     }
                     check(!routineWakeHeld())
@@ -328,6 +379,7 @@ class MappingSoundProbe {
                     waitFor { wakeLock.get(bridge) == null }
                     check(!power.isInteractive && !routineWakeHeld())
                     check(media.poll(250, TimeUnit.MILLISECONDS) == null)
+                    runner.runOnMainSync { checkRoutineResult(RoutineStartControl.CAMERA_RECORDING, ActionStatus.SENT) }
                 } finally {
                     runner.runOnMainSync {
                         bridge.cancelArmedRoutine()
@@ -335,6 +387,8 @@ class MappingSoundProbe {
                     }
                     runner.uiAutomation.executeShellCommand("input keyevent KEYCODE_WAKEUP").close()
                 }
+                verifySharedPhoneVolume(bridge, audio)
+                verifyProfileChangeReceipt(bridge, app, media)
             } finally {
                 replacement.release()
             }
@@ -349,6 +403,318 @@ class MappingSoundProbe {
             sound.delete()
             prefs.edit().remove(MAPPING_SOUND_ENABLED).remove(MAPPING_SOUND_URI).apply()
         }
+    }
+
+    private fun verifySharedPhoneVolume(bridge: BridgeService, audio: AudioManager) {
+        val stream = AudioManager.STREAM_MUSIC
+        val original = audio.getStreamVolume(stream)
+        val middle = audio.getStreamMaxVolume(stream) / 2
+        check(middle > audio.getStreamMinVolume(stream))
+        try {
+            audio.setStreamVolume(stream, middle, 0)
+            waitFor { audio.getStreamVolume(stream) == middle }
+            runner.runOnMainSync {
+                check(bridge.setCasioCnctAction(CasioCnctAction.VOLUME_UP))
+                casioGesture.invoke(bridge, WatchButton.LOWER_LEFT, SystemClock.elapsedRealtimeNanos())
+                val receipt = checkNotNull(bridge.latestAssignment).outputs.single()
+                check(receipt.action.id == AndroidPhoneDevice.actionId(PhoneControl.VOLUME_UP))
+                check(receipt.receipt?.status == ActionStatus.SENT)
+            }
+            waitFor { audio.getStreamVolume(stream) > middle }
+            val pressed = PadButton.PHONE_2
+            val lower = checkNotNull(AndroidPhoneDevice.actionId(PhoneControl.VOLUME_DOWN))
+            runner.runOnMainSync {
+                val phone = checkNotNull(bridge.registeredDevices()[AndroidPhoneDevice.ref])
+                val trigger = InputEvent.activation(phone.id, ControlId(pressed.name), 0).trigger
+                check(bridge.setDeviceAssignment(trigger, listOf(Action(phone.id, lower))))
+            }
+            SystemClock.sleep(40)
+            runner.runOnMainSync {
+                bridge.pressPhoneButton(pressed)
+                check(bridge.latestAssignment?.outputs?.single()?.receipt?.status == ActionStatus.SENT)
+            }
+            waitFor { audio.getStreamVolume(stream) == middle }
+        } finally {
+            audio.setStreamVolume(stream, original, 0)
+        }
+    }
+
+    private fun verifyProfileChangeReceipt(bridge: BridgeService, app: Context, playback: LinkedBlockingQueue<Unit>) {
+        val original = bridge.activeRemoteProfile
+        val computerRef = checkNotNull(MediaAssignmentRouting.computerRef("02:00:00:00:00:B3"))
+        val computers = app.getSharedPreferences("desktop_bookmarks_v1", Context.MODE_PRIVATE)
+        val pressed = PadButton.PHONE_3
+        val change = ProfileAction.NEXT_PROFILE.capability.id
+        try {
+            runner.runOnMainSync {
+                check(bridge.createNamedRemoteProfile("Switch fixture") == null)
+                bridge.selectNamedRemoteProfile(original)
+                check(bridge.activeRemoteProfile == original)
+                check(computers.edit().putString(computerRef.localId, "Offline switch fixture").commit())
+                val devices = bridge.registeredDevices()
+                val phone = checkNotNull(devices[AndroidPhoneDevice.ref])
+                val speaker = checkNotNull(devices[MediaAssignmentRouting.phone.ref])
+                val profiles = checkNotNull(devices[ProfileAction.ref])
+                val computer = checkNotNull(devices[computerRef])
+                val trigger = InputEvent.activation(phone.id, ControlId(pressed.name), 0).trigger
+                check(bridge.setDeviceAssignment(trigger, listOf(
+                    Action(profiles.id, change),
+                    Action(speaker.id, MediaAssignmentRouting.actionId(MediaMappingAction.PREVIOUS_TRACK)),
+                    Action(computer.id, MediaAssignmentRouting.actionId(MediaMappingAction.NEXT_TRACK)),
+                ))) { bridge.remoteFeedback }
+                val history = bridge.latestAssignment
+                check(bridge.startInputIdentification())
+                bridge.pressPhoneButton(pressed)
+                check(bridge.activeRemoteProfile == original && bridge.latestAssignment === history)
+                bridge.stopInputIdentification()
+            }
+            check(playback.poll(250, TimeUnit.MILLISECONDS) == null)
+            runner.runOnMainSync {
+                bridge.pressPhoneButton(pressed)
+                val entry = checkNotNull(bridge.latestAssignment)
+                check(bridge.activeRemoteProfile.name == "Switch fixture") { bridge.phoneButtonFeedback }
+                check(entry.profile == original)
+                check(entry.outputs.first().action.id == change)
+                check(entry.outputs.map { it.receipt?.status } == listOf(ActionStatus.CONFIRMED, ActionStatus.SENT, ActionStatus.FAILED)) { entry }
+            }
+            check(playback.poll(4, TimeUnit.SECONDS) != null)
+            check(playback.poll(250, TimeUnit.MILLISECONDS) == null)
+        } finally {
+            runner.runOnMainSync {
+                bridge.selectNamedRemoteProfile(original)
+                val phone = checkNotNull(bridge.registeredDevices()[AndroidPhoneDevice.ref])
+                val trigger = InputEvent.activation(phone.id, ControlId(pressed.name), 0).trigger
+                check(bridge.setDeviceAssignment(trigger, emptyList()))
+                computers.edit().remove(computerRef.localId).apply()
+            }
+        }
+    }
+
+    private fun verifySavedPlayback(
+        bridge: BridgeService,
+        app: Context,
+        originalPlayer: MediaSession,
+        received: LinkedBlockingQueue<Unit>,
+    ) {
+        val previous = MediaMappingAction.PREVIOUS_TRACK
+        val button = WatchButton.LOWER_RIGHT
+        val mappings = app.getSharedPreferences("mappings", Context.MODE_PRIVATE)
+        val computers = app.getSharedPreferences("desktop_bookmarks_v1", Context.MODE_PRIVATE)
+        val watchAddress = "02:00:00:00:00:B1"
+        val computerRef = checkNotNull(MediaAssignmentRouting.computerRef("02:00:00:00:00:B2"))
+        val replacement = MediaSession(app, "Replacement mapped player")
+        fun results() = checkNotNull(bridge.latestAssignment).outputs
+        fun pressWatch() {
+            val now = SystemClock.elapsedRealtimeNanos()
+            casioAdvertisement.invoke(bridge, now)
+            casioGesture.invoke(bridge, button, now)
+        }
+        runner.runOnMainSync {
+            bridge.selectMediaTarget(app.packageName)
+            check(bridge.setGamepadAction(PadButton.PHONE_1, PadAction.PREVIOUS_TRACK,
+                mediaTarget = PadMediaTarget.PHONE, phonePlayer = app.packageName))
+            check(bridge.setCasioShortAction(CasioShortAction.PHONE_PREVIOUS_TRACK))
+            bridge.setMediaMapping(SonyKey.MOVIE, previous)
+        }
+        fun expectPlayback(press: () -> Unit) {
+            SystemClock.sleep(40)
+            runner.runOnMainSync {
+                press()
+                val phone = checkNotNull(bridge.registeredDevices()[MediaAssignmentRouting.phone.ref]).id
+                check(results().first().action.device == phone && results().first().receipt?.status == ActionStatus.SENT)
+            }
+            check(received.poll(4, TimeUnit.SECONDS) != null)
+            check(received.poll(200, TimeUnit.MILLISECONDS) == null)
+        }
+        expectPlayback { check(bridge.pressPhoneMediaControl(previous).state == TargetDelivery.State.SENT) }
+        expectPlayback { bridge.pressPhoneButton(PadButton.PHONE_1) }
+        expectPlayback { sonyMovie(bridge) }
+        expectPlayback(::pressWatch)
+        try {
+            runner.runOnMainSync {
+                check(bridge.savedCasioWatchAddress == null)
+                check(mappings.edit().putString("casio_watch", watchAddress).commit())
+                check(computers.edit().putString(computerRef.localId, "Offline computer fixture").commit())
+                val devices = bridge.registeredDevices()
+                val watch = checkNotNull(devices[LegacyDeviceRegistrations.watchRef(watchAddress)])
+                val phone = checkNotNull(devices[MediaAssignmentRouting.phone.ref])
+                val computer = checkNotNull(devices[computerRef])
+                val trigger = InputEvent.activation(watch.id, ControlId(button.name), 0).trigger
+                check(bridge.setDeviceAssignment(trigger, listOf(
+                    Action(phone.id, MediaAssignmentRouting.actionId(previous)),
+                    Action(computer.id, MediaAssignmentRouting.actionId(MediaMappingAction.NEXT_TRACK)),
+                )))
+            }
+            expectPlayback {
+                pressWatch()
+                check(results().map { it.receipt?.status } == listOf(ActionStatus.SENT, ActionStatus.FAILED))
+            }
+
+            val time = SystemClock.elapsedRealtimeNanos()
+            runner.runOnMainSync { casioAdvertisement.invoke(bridge, time) }
+            originalPlayer.isActive = false
+            replacement.setCallback(object : MediaSession.Callback() {
+                override fun onSkipToPrevious() { received.add(Unit) }
+            }, Handler(Looper.getMainLooper()))
+            replacement.setPlaybackState(PlaybackState.Builder().setActions(PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+                .setState(PlaybackState.STATE_PAUSED, 0L, 0f).build())
+            replacement.isActive = true
+            waitFor { app.packageName in bridge.mediaTargets() }
+            runner.runOnMainSync {
+                casioGesture.invoke(bridge, button, time)
+                check(results().map { it.receipt?.status } == listOf(ActionStatus.FAILED, ActionStatus.FAILED))
+                check(results().first().receipt?.detail?.contains("Selected media session changed") == true)
+            }
+            check(received.poll(300, TimeUnit.MILLISECONDS) == null)
+            expectPlayback(::pressWatch)
+            verifyWatchRoutinePlayback(bridge, app, watchAddress, originalPlayer, replacement, received)
+        } finally {
+            replacement.release()
+            originalPlayer.isActive = true
+            runner.runOnMainSync {
+                val watch = bridge.registeredDevices()[LegacyDeviceRegistrations.watchRef(watchAddress)]
+                if (watch != null) bridge.setDeviceAssignment(InputEvent.activation(watch.id, ControlId(button.name), 0).trigger, emptyList())
+                mappings.edit().remove("casio_watch").apply()
+                computers.edit().remove(computerRef.localId).apply()
+            }
+        }
+        waitFor { app.packageName in bridge.mediaTargets() }
+    }
+
+    private fun verifyWatchRoutinePlayback(
+        bridge: BridgeService,
+        app: Context,
+        watchAddress: String,
+        original: MediaSession,
+        replacement: MediaSession,
+        previousCommands: LinkedBlockingQueue<Unit>,
+    ) {
+        val routine = RoutineRef(UUID.randomUUID().toString())
+        val nextCommands = LinkedBlockingQueue<Unit>()
+        val media = AndroidMediaOutput(app)
+        val nextTrack = MediaAssignmentRouting.actionId(MediaMappingAction.NEXT_TRACK)
+        val routineAction = RoutineAssignmentRouting.actionId(routine.id)
+        val button = WatchButton.LOWER_RIGHT
+        val playbackState = PlaybackState.Builder()
+            .setActions(PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SKIP_TO_NEXT)
+            .setState(PlaybackState.STATE_PAUSED, 0, 0f).build()
+        lateinit var trigger: Trigger
+        replacement.setCallback(object : MediaSession.Callback() {
+            override fun onSkipToPrevious() { previousCommands.add(Unit) }
+            override fun onSkipToNext() { nextCommands.add(Unit) }
+        }, Handler(Looper.getMainLooper()))
+        replacement.setPlaybackState(playbackState)
+        original.setPlaybackState(playbackState)
+        runner.runOnMainSync {
+            val devices = bridge.registeredDevices()
+            val watch = checkNotNull(devices[LegacyDeviceRegistrations.watchRef(watchAddress)])
+            val phone = checkNotNull(devices[MediaAssignmentRouting.phone.ref])
+            trigger = InputEvent.activation(watch.id, ControlId(button.name), 0).trigger
+            val settings = TakeMacroSettings(name = "Watch playback fixture", cameraEnabled = false,
+                phoneAction = MediaMappingAction.PREVIOUS_TRACK, phonePlayer = app.packageName,
+                phone = RoutineStepPolicy(2, continueOnFailure = true),
+                devicePlan = listOf(RoutineStep.BuiltIn("PHONE"),
+                    RoutineStep.DeviceAction(Action(phone.id, nextTrack), RoutineStepPolicy(2))))
+            check(bridge.saveTakeMacroSettings(routine, settings)) { bridge.remoteFeedback }
+            val routines = checkNotNull(bridge.registeredDevices()[RoutineAssignmentRouting.ref])
+            check(bridge.setDeviceAssignment(trigger, listOf(Action(routines.id, routineAction)))) { bridge.remoteFeedback }
+        }
+
+        try {
+            val captured = SystemClock.elapsedRealtimeNanos()
+            runner.runOnMainSync { casioAdvertisement.invoke(bridge, captured) }
+            replacement.isActive = false
+            original.isActive = true
+            waitFor { media.routineTargetSession(app.packageName) == original.sessionToken }
+            runner.runOnMainSync { casioGesture.invoke(bridge, button, captured) }
+            waitFor { bridge.latestAssignment?.outputs?.singleOrNull()?.receipt?.status == ActionStatus.FAILED }
+            runner.runOnMainSync {
+                val run = checkNotNull(bridge.latestAssignment)
+                check(run.input.trigger == trigger && run.outputs.single().action.id == routineAction)
+                check(bridge.takeMacroFeedback.lines().count { it.contains("session changed") } == 2) { bridge.takeMacroFeedback }
+            }
+            check(previousCommands.poll(250, TimeUnit.MILLISECONDS) == null && nextCommands.isEmpty())
+
+            original.isActive = false
+            replacement.isActive = true
+            waitFor { media.routineTargetSession(app.packageName) == replacement.sessionToken }
+            runner.runOnMainSync {
+                val now = SystemClock.elapsedRealtimeNanos()
+                casioAdvertisement.invoke(bridge, now)
+                casioGesture.invoke(bridge, button, now)
+            }
+            check(previousCommands.poll(5, TimeUnit.SECONDS) != null)
+            check(nextCommands.poll(5, TimeUnit.SECONDS) != null)
+            waitFor { bridge.latestAssignment?.outputs?.singleOrNull()?.receipt?.status == ActionStatus.SENT }
+            check(previousCommands.poll(250, TimeUnit.MILLISECONDS) == null && nextCommands.isEmpty())
+        } finally {
+            runner.runOnMainSync {
+                check(bridge.setDeviceAssignment(trigger, emptyList()))
+                check(bridge.deleteRoutine(routine))
+            }
+            original.setPlaybackState(PlaybackState.Builder().setActions(PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+                .setState(PlaybackState.STATE_PAUSED, 0, 0f).build())
+        }
+    }
+
+    private fun sonyMovie(bridge: BridgeService) {
+        sonyPacket.invoke(bridge, byteArrayOf(1, 0x0F), SystemClock.elapsedRealtimeNanos())
+        sonyPacket.invoke(bridge, byteArrayOf(1, 0x0E), SystemClock.elapsedRealtimeNanos())
+    }
+
+    private fun verifyCombinedMedia(
+        bridge: BridgeService,
+        player: String,
+        session: MediaSession,
+        received: LinkedBlockingQueue<Unit>,
+    ) {
+        fun watchPress(time: Long) = casioGesture.invoke(bridge, WatchButton.LOWER_LEFT, time)
+        fun results() = bridge.latestAssignment?.outputs?.map { it.receipt?.status }
+        val partial = listOf(ActionStatus.FAILED, ActionStatus.SENT, ActionStatus.FAILED)
+        runner.runOnMainSync {
+            bridge.selectRemoteProfile(RemoteProfile.COMBINED)
+            bridge.selectMediaTarget(player)
+            check(bridge.mediaTarget == player)
+            bridge.setCombinedActions(CombinedActions(photo = true, android = MediaMappingAction.PREVIOUS_TRACK,
+                desktop = MediaMappingAction.NEXT_TRACK))
+            check(bridge.setCasioCnctAction(CasioCnctAction.RUN_COMBINED))
+            val previous = bridge.latestAssignment
+            check(bridge.startInputIdentification())
+            sonyMovie(bridge)
+            watchPress(SystemClock.elapsedRealtimeNanos())
+            check(bridge.latestAssignment === previous)
+            bridge.stopInputIdentification()
+        }
+        check(received.poll(300, TimeUnit.MILLISECONDS) == null)
+        runner.runOnMainSync {
+            sonyMovie(bridge)
+            check(results() == partial) { "Sony results ${results()} · ${bridge.combinedFeedback}" }
+        }
+        check(received.poll(4, TimeUnit.SECONDS) != null)
+        check(received.poll(300, TimeUnit.MILLISECONDS) == null)
+
+        runner.runOnMainSync {
+            val time = SystemClock.elapsedRealtimeNanos()
+            casioAdvertisement.invoke(bridge, time)
+            watchPress(time)
+            check(results() == partial) { bridge.combinedFeedback }
+            check(bridge.casioWatchStatus.contains("Partial success"))
+        }
+        check(received.poll(4, TimeUnit.SECONDS) != null)
+        check(received.poll(300, TimeUnit.MILLISECONDS) == null)
+
+        session.isActive = false
+        waitFor { player !in bridge.mediaTargets() }
+        val time = SystemClock.elapsedRealtimeNanos()
+        runner.runOnMainSync { casioAdvertisement.invoke(bridge, time) }
+        session.isActive = true
+        waitFor { player in bridge.mediaTargets() }
+        runner.runOnMainSync {
+            watchPress(time)
+            check(results() == List(3) { ActionStatus.FAILED }) { bridge.combinedFeedback }
+            check(bridge.casioWatchStatus.contains("Selected media session changed"))
+        }
+        check(received.poll(300, TimeUnit.MILLISECONDS) == null)
     }
 
     private fun waitFor(condition: () -> Boolean) {

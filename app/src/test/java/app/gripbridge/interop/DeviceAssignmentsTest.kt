@@ -22,7 +22,7 @@ class DeviceAssignmentsTest {
         val saved = mapOf(DeviceAssignments.key(hold) to DeviceAssignments.encode(listOf(target)))
         assertEquals(listOf(target), DeviceAssignments.decode(saved[DeviceAssignments.key(hold)]))
         assertTrue(DeviceAssignments.decode(saved[DeviceAssignments.key(single)]).isEmpty())
-        assertEquals(watch.id, DeviceAssignments.source(DeviceAssignments.localKeys(saved).single()))
+        assertEquals(watch.id, DeviceAssignments.stored(saved).single().assignment.trigger.device)
         assertTrue(DeviceAssignments.decode("camera|action|unexpected").isEmpty())
     }
 
@@ -35,10 +35,23 @@ class DeviceAssignmentsTest {
         val newKey = DeviceAssignments.key(trigger)
         val old = mapOf(oldKey to "camera|photo")
         val next = old + (newKey to DeviceAssignments.encode(listOf(first, second)))
-        assertEquals(setOf(oldKey), DeviceAssignments.localKeys(old))
+        assertEquals(oldKey, DeviceAssignments.stored(old).single().key)
         assertEquals(listOf(first), DeviceAssignments.decode(old.getValue(oldKey)))
-        assertEquals(setOf(newKey), DeviceAssignments.localKeys(next))
-        assertEquals(listOf(first, second), DeviceAssignments.decode(next.getValue(newKey)))
+        val saved = DeviceAssignments.stored(next).single()
+        assertEquals(newKey, saved.key)
+        assertEquals(listOf(first, second), saved.assignment.actions)
         assertTrue(DeviceAssignments.decode(DeviceAssignments.encode(listOf(first, first.copy(id = second.id)))).isEmpty())
+    }
+
+    @Test
+    fun invalidTriggersDoNotReserveActionsAndDamagedCurrentValuesDoNotRestoreLegacyRoutes() {
+        val trigger = Trigger(DeviceId("input"), ControlId("button"), Gesture.ACTIVATE)
+        val legacy = DeviceAssignments.legacyKey(trigger)
+        val current = DeviceAssignments.key(trigger)
+        val corrupted = mapOf(legacy to "camera|photo", current to false,
+            current.replace("ACTIVATE", "UNSUPPORTED") to "camera|photo")
+
+        assertEquals(current, DeviceAssignments.storedKey(trigger, corrupted::containsKey))
+        assertTrue(DeviceAssignments.stored(corrupted).isEmpty())
     }
 }

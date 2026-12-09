@@ -1,9 +1,10 @@
 package app.gripbridge.remote
 
+import app.gripbridge.interop.RoutineStepPolicy
+import app.gripbridge.interop.RoutineRunner
+import app.gripbridge.interop.toActionReceipt
 import app.gripbridge.core.DjiProtocol
 import app.gripbridge.core.DjiSession
-import app.gripbridge.core.MacroStepPolicy
-import app.gripbridge.core.TakeMacroRunner
 import app.gripbridge.core.TargetDelivery
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -39,13 +40,13 @@ class ObsOutputTest {
         camera.receive(DjiProtocol.Frame(2, 77, 0, 0x19, DjiProtocol.connection(0xFF55, ByteArray(6), 2, 0)))
         status(false)
         val record = camera.prepareRoutineRecording(true)
-        val runner = TakeMacroRunner({ 100L }) {}
+        val runner = RoutineRunner({ 100L }) {}
         val requests = mutableListOf<String>()
         var obsStarts = 0
-        val cameraStep = TakeMacroRunner.Step("Camera", MacroStepPolicy(6), observesCompletion = true) { _, finish ->
-            record(finish)
+        val cameraStep = RoutineRunner.Step("Camera", RoutineStepPolicy(6)) { _, finish ->
+            record { finish(it.toActionReceipt(observedCompletion = true)) }
         }
-        val obsStep = TakeMacroRunner.Step("OBS", MacroStepPolicy(4), observesCompletion = true) { _, finish ->
+        val obsStep = RoutineRunner.Step("OBS", RoutineStepPolicy(4)) { _, finish ->
             obsStarts++
             finish(exchange(ObsAction.Recording(true)) { socket, request ->
                 val type = request["requestType"].asString
@@ -53,7 +54,7 @@ class ObsOutputTest {
                 reply(socket, request, JsonObject().apply {
                     if (type == "GetRecordStatus") addProperty("outputActive", requests.size >= 3)
                 })
-            })
+            }.toActionReceipt(observedCompletion = true))
         }
 
         assertTrue(runner.start("Camera and OBS", listOf(cameraStep, obsStep)))

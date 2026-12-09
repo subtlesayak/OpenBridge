@@ -9,18 +9,16 @@ class CameraSessionOwnershipTest {
     @Test fun companionHandoffAdmitsOnlyFreshIdleLinkedCameraOrNoLink() {
         val owner = CameraSessionOwnership()
         fun blocked(evidence: CameraSessionOwnership.Evidence = idle(), linked: Boolean = true,
-            waking: Boolean = false, routine: Boolean = false, sonyWifiActive: Boolean = false) =
-            owner.companionHandoffBlock(linked, evidence, waking, routine, sonyWifiActive)
+            waking: Boolean = false, requestPending: Boolean = false) =
+            owner.companionHandoffBlock(linked, evidence, waking, requestPending)
         assertNull(blocked())
         assertNull(blocked(idle().copy(authorized = false), linked = false))
         assertNotNull(blocked(waking = true, linked = false))
-        for (linked in listOf(false, true)) {
-            assertTrue(blocked(linked = linked, sonyWifiActive = true)!!.contains("Disconnect Sony camera"))
-        }
+        assertTrue(blocked(linked = false, requestPending = true)!!.contains("current camera command"))
         assertNotNull(blocked(idle().copy(fresh = false)))
         assertNotNull(blocked(idle().copy(authorized = false)))
         assertNotNull(blocked(idle().copy(commandPending = true)))
-        assertNotNull(blocked(routine = true))
+        assertNotNull(blocked(requestPending = true))
         assertTrue(blocked(idle().copy(cameraState = 3))!!.contains("Stop recording"))
         assertNotNull(blocked(idle().copy(cameraState = 5)))
         owner.enter(true, idle())

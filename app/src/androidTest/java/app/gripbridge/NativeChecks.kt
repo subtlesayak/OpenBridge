@@ -4,7 +4,7 @@ import android.app.Instrumentation
 import android.os.Bundle
 import org.junit.runner.JUnitCore
 
-/** Device checks use synthetic cache images; they never connect to a camera. */
+/** Checks use synthetic media and camera fixtures. */
 class NativeChecks:Instrumentation() {
     internal var exportResumeProbe: String? = null
         private set
@@ -18,12 +18,24 @@ class NativeChecks:Instrumentation() {
     private var gamepadMediaProbe = false
     private var mappingSoundProbe = false
     private var rideRoutineTimestampProbe = false
+    internal var bleInspectorProbe: String? = null
+        private set
+    internal var cameraderieHandoffProbe: String? = null
+        private set
     private var primaryNavigationProbe = false
     private var desktopLinkCleanupProbe = false
     private var sonyRoutineProbe = false
+    private var wifiCameraControlsProbe = false
+    private var djiControlProbe = false
+    private var djiDiscoveryPermissionProbe = false
+    private var discoveryAccessProbe = false
     private var gadgetbridgeRefreshProbe = false
     private var appShortcutProbe = false
     internal var obsRoutinePort: Int? = null
+        private set
+    internal var visibleControlsPort: Int? = null
+        private set
+    internal var wakeRoutinePort: Int? = null
         private set
     internal var galleryRenderedSeek = false
         private set
@@ -43,12 +55,20 @@ class NativeChecks:Instrumentation() {
         gamepadMediaProbe = arguments?.getString("gamepadMediaProbe") == "true"
         mappingSoundProbe = arguments?.getString("mappingSoundProbe") == "true"
         rideRoutineTimestampProbe = arguments?.getString("rideRoutineTimestampProbe") == "true"
+        bleInspectorProbe = arguments?.getString("bleInspectorProbe")
+        cameraderieHandoffProbe = arguments?.getString("cameraderieHandoffProbe")
         primaryNavigationProbe = arguments?.getString("primaryNavigationProbe") == "true"
         desktopLinkCleanupProbe = arguments?.getString("desktopLinkCleanupProbe") == "true"
         sonyRoutineProbe = arguments?.getString("sonyRoutineProbe") == "true"
+        wifiCameraControlsProbe = arguments?.getString("wifiCameraControlsProbe") == "true"
+        djiControlProbe = arguments?.getString("djiControlProbe") == "true"
+        djiDiscoveryPermissionProbe = arguments?.getString("djiDiscoveryPermissionProbe") == "true"
+        discoveryAccessProbe = arguments?.getString("discoveryAccessProbe") == "true"
         gadgetbridgeRefreshProbe = arguments?.getString("gadgetbridgeRefreshProbe") == "true"
         appShortcutProbe = arguments?.getString("appShortcutProbe") == "true"
         obsRoutinePort = arguments?.getString("obsRoutinePort")?.toIntOrNull()?.takeIf { it in 1..65535 }
+        visibleControlsPort = arguments?.getString("visibleControlsPort")?.toIntOrNull()?.takeIf { it in 1..65535 }
+        wakeRoutinePort = arguments?.getString("wakeRoutinePort")?.toIntOrNull()?.takeIf { it in 1..65535 }
         casioButtonCount = arguments?.getString("casioButtonCount")?.toIntOrNull()?.coerceIn(1, 3) ?: 1
         start()
     }
@@ -63,7 +83,7 @@ class NativeChecks:Instrumentation() {
         } else if (casioFindProbe) {
             JUnitCore.runClasses(app.gripbridge.remote.CasioFindProbe::class.java)
         } else if (casioHandsFreeProbe) {
-            JUnitCore.runClasses(app.gripbridge.remote.CasioHandsFreeProbe::class.java)
+            JUnitCore.runClasses(app.gripbridge.remote.HandsFreePhoneProbe::class.java)
         } else if (gallerySeekProbe) {
             JUnitCore.runClasses(app.gripbridge.gallery.media.GallerySeekProbe::class.java)
         } else if (androidMediaCommandProbe) {
@@ -72,18 +92,34 @@ class NativeChecks:Instrumentation() {
             JUnitCore.runClasses(app.gripbridge.remote.GamepadMediaProbe::class.java)
         } else if (desktopLinkCleanupProbe) {
             JUnitCore.runClasses(app.gripbridge.remote.DesktopLinkCleanupProbe::class.java)
+        } else if (djiControlProbe) {
+            JUnitCore.runClasses(DjiControlAssignmentProbe::class.java)
+        } else if (discoveryAccessProbe) {
+            JUnitCore.runClasses(DiscoveryAccessProbe::class.java)
+        } else if (djiDiscoveryPermissionProbe) {
+            JUnitCore.runClasses(DjiDiscoveryPermissionProbe::class.java)
+        } else if (wifiCameraControlsProbe) {
+            JUnitCore.runClasses(WifiCameraControlsProbe::class.java)
         } else if (sonyRoutineProbe) {
             JUnitCore.runClasses(app.gripbridge.sony.SonyRoutineProbe::class.java)
         } else if (gadgetbridgeRefreshProbe) {
             JUnitCore.runClasses(app.gripbridge.remote.GadgetbridgeRefreshProbe::class.java)
         } else if (appShortcutProbe) {
             JUnitCore.runClasses(app.gripbridge.remote.AppShortcutProbe::class.java)
+        } else if (bleInspectorProbe != null) {
+            JUnitCore.runClasses(BleInspectorProbe::class.java)
+        } else if (cameraderieHandoffProbe != null) {
+            JUnitCore.runClasses(CameraderieHandoffProbe::class.java)
         } else if (primaryNavigationProbe) {
             JUnitCore.runClasses(PrimaryNavigationProbe::class.java)
         } else if (rideRoutineTimestampProbe) {
             JUnitCore.runClasses(app.gripbridge.sessions.RideRoutineTimestampProbe::class.java)
         } else if (mappingSoundProbe) {
             JUnitCore.runClasses(app.gripbridge.remote.MappingSoundProbe::class.java)
+        } else if (wakeRoutinePort != null) {
+            JUnitCore.runClasses(app.gripbridge.remote.WakeRoutineProbe::class.java)
+        } else if (visibleControlsPort != null) {
+            JUnitCore.runClasses(app.gripbridge.remote.VisibleControlsProbe::class.java)
         } else if (obsRoutinePort != null) {
             JUnitCore.runClasses(app.gripbridge.remote.ObsRoutineProbe::class.java)
         } else if (exportResumeProbe != null) {

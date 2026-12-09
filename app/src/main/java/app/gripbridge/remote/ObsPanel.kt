@@ -9,7 +9,9 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import app.gripbridge.BridgeService
+import app.gripbridge.interop.SavedOutputDevices
 import app.gripbridge.ui.UiKit
+import app.gripbridge.ui.confirmDeviceRemoval
 import app.gripbridge.ui.openAppPermissionSettings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
@@ -50,7 +52,8 @@ internal class ObsPanel(
     }
 
     private fun show(service: BridgeService) {
-        if (service.obsAddress == null) {
+        val saved = service.obsAddress
+        if (saved == null) {
             configure(service)
             return
         }
@@ -65,10 +68,15 @@ internal class ObsPanel(
             "Unmute input" to { namedAction("Unmute input", "Input name") { execute(service, ObsAction.Mute(it, false)) } },
             "Edit connection" to { configure(service) },
             "Forget connection" to {
-                MaterialAlertDialogBuilder(activity).setTitle("Forget OBS connection?")
-                    .setNegativeButton("Cancel", null).setPositiveButton("Forget") { _, _ ->
-                        if (!service.forgetObs()) error("Couldn't forget the OBS connection.")
-                    }.show()
+                val impact = service.deviceRemovalImpact(SavedOutputDevices.obsRef(saved))
+                val message = listOf("You’ll need the OBS password to add this connection again.", impact)
+                    .filter(String::isNotBlank).joinToString("\n\n")
+                confirmDeviceRemoval(activity, "OBS connection", message) {
+                    if (this.service() === service && !service.forgetObs(saved)) {
+                        Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_LONG).show()
+                    }
+                    this.service()?.let(::render)
+                }
             },
         )
         MaterialAlertDialogBuilder(activity).setTitle("OBS Studio")
@@ -77,7 +85,7 @@ internal class ObsPanel(
     }
 
     private fun execute(service: BridgeService, action: ObsAction) {
-        if (service.obsPermissionRequired) {
+        if (service.localNetworkPermissionRequired) {
             MaterialAlertDialogBuilder(activity).setTitle("Allow local network access")
                 .setMessage("Allow access to reach OBS on your network, then select the OBS action again.")
                 .setNegativeButton("Cancel", null)

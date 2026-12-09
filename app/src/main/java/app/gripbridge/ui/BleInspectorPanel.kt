@@ -92,8 +92,10 @@ internal class BleInspectorPanel(private val activity: AppCompatActivity, privat
         val samples = ui.text("", UiKit.Type.small, secondary = true)
         ui.add(content, ui.text("Services and notifications", bold = true), 20)
         ui.add(content, status, 4)
+        var disconnectShown = false
         val read = ui.action("Read services") {
-            inspector.inspect(device)
+            if (disconnectShown) inspector.disconnect() else inspector.inspect(device)
+            render?.invoke()
         }
         ui.add(content, read, 4)
         ui.add(content, samples, 8)
@@ -102,6 +104,10 @@ internal class BleInspectorPanel(private val activity: AppCompatActivity, privat
         var notificationButtons = emptyList<View>()
         render = {
             if (status.text != inspector.status) status.text = inspector.status
+            if (disconnectShown != inspector.inspecting) {
+                disconnectShown = inspector.inspecting
+                read.text = if (disconnectShown) "Disconnect" else "Read services"
+            }
             if (previous != inspector.characteristics) {
                 previous = inspector.characteristics
                 services.removeAllViews()
@@ -126,10 +132,6 @@ internal class BleInspectorPanel(private val activity: AppCompatActivity, privat
             val observations = sampleText(inspector.samples, "")
             if (samples.text != observations) samples.text = observations
             samples.visibility = if (observations.isBlank()) View.GONE else View.VISIBLE
-        }
-        read.setOnClickListener {
-            read.visibility = View.GONE
-            inspector.inspect(device)
         }
         open(device.label, content)
         handler.removeCallbacks(refresh)

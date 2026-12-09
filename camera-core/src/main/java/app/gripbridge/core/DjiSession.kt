@@ -243,6 +243,11 @@ class DjiSession(
     fun prepareRoutinePhoto(): ((TargetDelivery) -> Unit) -> Unit =
         prepareRoutineCommand { complete -> capturePhoto(complete) }
 
+    fun prepareRoutineMode(photo: Boolean): ((TargetDelivery) -> Unit) -> Unit =
+        prepareRoutineCommand { complete ->
+            if (photo) selectPhotoMode(complete) else selectVideoMode(complete)
+        }
+
     /** Bind delayed routine steps to the current authorized session and awake period. */
     private fun prepareRoutineCommand(send: ((TargetDelivery) -> Unit) -> Unit): ((TargetDelivery) -> Unit) -> Unit {
         val authorizedGeneration = generation.takeIf { auth == Auth.AUTHORIZED }

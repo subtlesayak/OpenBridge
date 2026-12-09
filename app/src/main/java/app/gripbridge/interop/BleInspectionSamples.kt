@@ -20,4 +20,9 @@ internal class BleInspectionSamples {
     }
 
     fun snapshot(): List<BleSample> = samples.values.toList().asReversed()
+
+    fun clear() {
+        samples.clear()
+        previous = null
+    }
 }

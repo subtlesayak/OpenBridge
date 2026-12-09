@@ -12,19 +12,19 @@ internal class WifiCameraBookmarks(private val preferences: SharedPreferences) {
         preferences.edit().putString("$prefix.label", label).putStringSet("$prefix.actions", controlIds).apply()
     }
 
-    fun forget(kind: WifiCameraKind) {
-        val edit = preferences.edit()
-        preferences.all.keys.filter { it.startsWith("${kind.name}:") }.forEach(edit::remove)
-        edit.apply()
+    fun forget(kind: WifiCameraKind, ref: DeviceRef): Boolean {
+        require(ref.adapter == kind.adapter)
+        val prefix = "${kind.name}:${ref.localId}"
+        return preferences.edit().remove("$prefix.label").remove("$prefix.actions").commit()
     }
 
-    fun snapshot(): List<DeviceRegistration> {
+    fun snapshot(kind: WifiCameraKind): List<DeviceRegistration> {
         val values = preferences.all
+        val prefix = "${kind.name}:"
         return values.mapNotNull { (key, value) ->
             val label = value as? String ?: return@mapNotNull null
-            if (!key.endsWith(".label")) return@mapNotNull null
-            val kind = WifiCameraKind.entries.firstOrNull { key.startsWith("${it.name}:") } ?: return@mapNotNull null
-            val ref = DeviceRef(kind.adapter, key.substringAfter(':').removeSuffix(".label"))
+            if (!key.startsWith(prefix) || !key.endsWith(".label")) return@mapNotNull null
+            val ref = DeviceRef(kind.adapter, key.removePrefix(prefix).removeSuffix(".label"))
             val ids = values[key.removeSuffix(".label") + ".actions"] as? Set<*> ?: emptySet<Any>()
             val capabilities = CameraOperation.entries.filter { it.name in ids }.map { ActionCapability(it.action, it.label, requiresConfiguration = it == CameraOperation.PRESET) }
             DeviceRegistration(ref, label, DeviceCapabilities(actions = capabilities))

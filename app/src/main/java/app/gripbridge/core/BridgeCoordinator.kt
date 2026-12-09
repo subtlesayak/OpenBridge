@@ -15,7 +15,7 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
     internal var playbackDestination: (RemoteProfile, RockerMode?, MediaMappingAction?) -> String =
         { profile, _, _ -> profile.label() }
     internal var rideMarkerKey: () -> SonyKey? = { null }
-    internal var sessionOutput: (SessionAction) -> Unit = {}
+    internal var sessionOutput: (SonyKey, SessionAction) -> Unit = { _, _ -> }
     internal var sonyRoutine: (SonyKey) -> RoutineRef? = { null }
     internal var bankRoutine: (RockerMode, SonyKey) -> RoutineRef? = { _, _ -> null }
     internal var registeredSonyOutput: (SonyKey) -> Boolean = { false }
@@ -36,9 +36,9 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
     internal var bankMediaMapping: (RockerMode, SonyKey, RemoteProfile) -> MediaMappingAction = { _, key, target -> mediaMapping(key, target) }
     internal var bankCameraMapping: (RockerMode, SonyKey) -> MappingAction = { _, key -> mapping(key) }
     internal var rockerRoute: (RockerMode) -> RockerRoute = { RockerRoute.defaults(RockerTarget.UNASSIGNED) }
-    internal var rockerCameraOutput: (MappingAction) -> Unit = { dispatchCameraAction(it, "Sony rocker") }
+    internal var rockerCameraOutput: (SonyKey, MappingAction) -> Unit = { key, action -> dispatchCameraAction(action, key.name) }
     internal var bankCameraDestination: (RockerMode, MappingAction) -> String = { _, _ -> cameraDestination() }
-    internal var bankCameraOutput: (RockerMode, SonyKey, MappingAction) -> Unit = { _, _, action -> rockerCameraOutput(action) }
+    internal var bankCameraOutput: (RockerMode, SonyKey, MappingAction) -> Unit = { _, key, action -> rockerCameraOutput(key, action) }
 
     fun selectProfile(value: RemoteProfile) {
         if (profile == value) return
@@ -114,7 +114,7 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
             if (press.ready(event, zoomThreshold)) {
                 if (learnAssignment == null && registeredSonyOutput(event.key)) return
                 val action = SessionAction.ADD_HIGHLIGHT
-                route(event.key, action.label, "Ride session") { sessionOutput(action) }
+                route(event.key, action.label, "Ride session") { sessionOutput(event.key, action) }
             }
             return
         }
@@ -257,7 +257,7 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
             }
             if (action == RockerAction.UNASSIGNED) return@route
             when (assignment.target) {
-                RockerTarget.CAMERA -> rockerCameraOutput(checkNotNull(action.camera))
+                RockerTarget.CAMERA -> rockerCameraOutput(key, checkNotNull(action.camera))
                 RockerTarget.ANDROID -> rockerMediaOutput(checkNotNull(mode), key, checkNotNull(action.media))
                 RockerTarget.DESKTOP -> desktopOutput(key, checkNotNull(action.media))
                 RockerTarget.UNASSIGNED -> Unit
@@ -268,14 +268,6 @@ class BridgeCoordinator(private val session: DjiSession, private val log: (Strin
     private inline fun route(key: SonyKey, action: String, target: String, send: () -> Unit) {
         val learn = learnAssignment
         if (learn == null) send() else learn(key, action, target)
-    }
-
-    internal fun acceptCasioCapture(result: ((TargetDelivery) -> Unit)? = null) {
-        if (!remoteActionsArmed || !cameraActionsAllowed()) {
-            result?.invoke(TargetDelivery.failed("Remote camera actions are paused."))
-            return
-        }
-        session.shutterByMode(result)
     }
 
     internal fun dispatchCameraAction(

@@ -1,6 +1,5 @@
 package app.gripbridge.interop
 
-import app.gripbridge.core.TargetDelivery
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -21,25 +20,29 @@ class AssignmentHistoryTest {
                 DeviceCapabilities(actions = listOf(ActionCapability(pause.id, "Pause")))),
         ))
         val history = AssignmentHistory(capacity = 2)
-        history.start(1, input, listOf(photo, pause), devices, 100)
+        val ride = Profile("ride", "Weekend ride")
+        val media = Profile("media", "Phone controls")
+        history.start(1, input, listOf(photo, pause), devices, ride, 100)
         val first = AssignmentExecution(listOf(photo, pause), { 0L }, { 100 }) { history.update(1, it.results) }
-        history.start(2, input.copy(receivedAtNanos = 20), listOf(pause), devices, 200)
+        history.start(2, input.copy(receivedAtNanos = 20), listOf(pause), devices, media, 200)
         val second = AssignmentExecution(listOf(pause), { 0L }, { 100 }) { history.update(2, it.results) }
 
-        second.record(pause, TargetDelivery.sent("Pause sent"))
-        first.record(photo, TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "Shutter accepted"))
+        second.record(pause, ActionReceipt(ActionStatus.SENT, "Pause sent"))
+        first.record(photo, ActionReceipt(ActionStatus.ACKNOWLEDGED, "Shutter accepted"))
         first.cancel("Player disconnected")
-        first.record(pause, TargetDelivery.sent("Late response"))
+        first.record(pause, ActionReceipt(ActionStatus.SENT, "Late response"))
         val (latest, previous) = history.recent()
         assertEquals(200L, latest.startedAtMillis)
+        assertEquals(media, latest.profile)
         assertEquals(ActionStatus.SENT, latest.outputs.single().receipt?.status)
         assertEquals(input, previous.input)
         assertEquals(control, previous.control)
+        assertEquals(ride, previous.profile)
         assertEquals(listOf("Take photo · Camera", "Pause · Player"), previous.outputs.map { it.label })
         assertEquals(listOf(ActionStatus.ACKNOWLEDGED, ActionStatus.UNCONFIRMED),
             previous.outputs.map { it.receipt?.status })
 
-        history.start(3, input, listOf(photo), devices, 300)
+        history.start(3, input, listOf(photo), devices, ride.copy(name = "Renamed ride"), 300)
         history.update(1, first.results())
         assertEquals(listOf(300L, 200L), history.recent().map { it.startedAtMillis })
         assertNull(history.latest?.outputs?.single()?.receipt)

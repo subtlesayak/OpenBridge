@@ -186,13 +186,13 @@ class RemoteProfileTest {
         bridge.mediaOutput = { _, _ -> error("Unexpected phone media") }
         bridge.desktopOutput = { _, _ -> error("Unexpected desktop media") }
         bridge.combinedOutput = { error("Unexpected combined action") }
-        val actions = mutableListOf<SessionAction>()
-        bridge.sessionOutput = actions::add
+        val actions = mutableListOf<Pair<SonyKey, SessionAction>>()
+        bridge.sessionOutput = { key, action -> actions += key to action }
         for (profile in RemoteProfile.entries) {
             bridge.selectProfile(profile)
             for (edge in listOf(Edge.PRESS, Edge.HOLD, Edge.RELEASE)) bridge.accept(SonyEvent(SonyKey.MOVIE, edge))
         }
-        assertEquals(List(RemoteProfile.entries.size) { SessionAction.ADD_HIGHLIGHT }, actions)
+        assertEquals(List(RemoteProfile.entries.size) { SonyKey.MOVIE to SessionAction.ADD_HIGHLIGHT }, actions)
         var learned = ""
         bridge.learnAssignment = { key, action, target -> learned = "$key · $action · $target" }
         bridge.accept(SonyEvent(SonyKey.MOVIE, Edge.PRESS))
@@ -201,10 +201,10 @@ class RemoteProfileTest {
     }
 
     @Test fun casioFindCyclesThroughIndividualProfilesAndLeavesCombinedForCamera() {
-        assertEquals(RemoteProfile.ANDROID_MEDIA, RemoteProfile.CAMERA.casioFindTarget())
-        assertEquals(RemoteProfile.DESKTOP_MEDIA, RemoteProfile.ANDROID_MEDIA.casioFindTarget())
-        assertEquals(RemoteProfile.CAMERA, RemoteProfile.DESKTOP_MEDIA.casioFindTarget())
-        assertEquals(RemoteProfile.CAMERA, RemoteProfile.COMBINED.casioFindTarget())
+        assertEquals(RemoteProfile.ANDROID_MEDIA, RemoteProfile.CAMERA.nextControlTarget())
+        assertEquals(RemoteProfile.DESKTOP_MEDIA, RemoteProfile.ANDROID_MEDIA.nextControlTarget())
+        assertEquals(RemoteProfile.CAMERA, RemoteProfile.DESKTOP_MEDIA.nextControlTarget())
+        assertEquals(RemoteProfile.CAMERA, RemoteProfile.COMBINED.nextControlTarget())
     }
 
     @Test fun rockerPlaybackIdentitySeparatesTheComputerAndAndroidPlayers() {
@@ -246,7 +246,7 @@ class RemoteProfileTest {
         bridge.routineDestination = { "Ride camera\nSaved computer · Reconnect computer" }
         bridge.sonyRoutineOutput = { _, _ -> error("Unexpected macro") }
         bridge.combinedOutput = { error("Unexpected combined action") }
-        bridge.rockerCameraOutput = { error("Unexpected camera action") }
+        bridge.rockerCameraOutput = { _, _ -> error("Unexpected camera action") }
         bridge.desktopOutput = { _, _ -> error("Unexpected desktop action") }
 
         var cameraName = "Ride camera"
@@ -307,7 +307,7 @@ class RemoteProfileTest {
             RockerMode.FOCUS to RockerRoute.defaults(RockerTarget.DESKTOP)
         ).toMutableMap()
         coordinator.rockerRoute = routes::getValue
-        coordinator.rockerCameraOutput = { calls.add("camera:$it") }
+        coordinator.rockerCameraOutput = { key, action -> calls.add("camera:$key:$action") }
         coordinator.desktopOutput = { _, action -> calls.add("desktop:$action") }
         coordinator.mediaOutput = { _, action -> calls.add("phone:$action") }
         coordinator.combinedOutput = { calls.add("movie") }
@@ -324,7 +324,7 @@ class RemoteProfileTest {
         press("024530", "024550", "024560", "024400", "024760", "024600")
         press("026D50", "026D50", "026C00", "026B50", "026A00", "010F", "010E")
         assertEquals(
-            listOf("camera:START_RECORDING", "camera:STOP_RECORDING", "desktop:NEXT_TRACK", "desktop:PLAY_PAUSE", "movie"),
+            listOf("camera:TELE:START_RECORDING", "camera:WIDE:STOP_RECORDING", "desktop:NEXT_TRACK", "desktop:PLAY_PAUSE", "movie"),
             calls
         )
 
@@ -407,51 +407,23 @@ class RemoteProfileTest {
         assertEquals(listOf(MediaMappingAction.NEXT_TRACK), desktop)
     }
 
-    @Test fun combinedMovieReportsIndependentOutcomesAndIgnoresAnOldCameraCallback() {
-        val camera = DjiSession(1, ByteArray(6), { 100L }, { _, _ -> error("Camera went through the individual route") }, {}, {})
+    @Test fun combinedMovieDispatchesOnceAndPreviewDoesNotSend() {
+        val camera = DjiSession(1, ByteArray(6), { 100L }, { _, _ -> error("Unexpected camera transport") }, {}, {})
         val coordinator = BridgeCoordinator(camera, {})
-        val combined = CombinedDispatch()
-        val completion = mutableListOf<(TargetDelivery) -> Unit>()
-        val plan = CombinedActions(photo = true, android = MediaMappingAction.PLAY_PAUSE, desktop = MediaMappingAction.NEXT_TRACK)
-        val calls = mutableListOf<String>()
-        var confirmations = 0
-        var desktopReady = false
-        coordinator.combinedOutput = {
-            combined.send(plan,
-                photo = { calls.add("Camera"); completion.add(it) },
-                android = { calls.add("Android"); TargetDelivery.sent("Pause requested") },
-                desktop = {
-                    calls.add("Desktop")
-                    if (desktopReady) TargetDelivery.sent("Next track requested") else TargetDelivery.failed("Desktop disconnected")
-                },
-                onSuccess = { confirmations++ },
-            )
-        }
+        var dispatches = 0
+        val previews = mutableListOf<String>()
+        coordinator.combinedOutput = { dispatches++ }
         coordinator.selectProfile(RemoteProfile.COMBINED)
         coordinator.accept(SonyEvent(SonyKey.C1, Edge.PRESS))
         coordinator.accept(SonyEvent(SonyKey.MOVIE, Edge.PRESS))
         coordinator.accept(SonyEvent(SonyKey.MOVIE, Edge.HOLD))
         coordinator.accept(SonyEvent(SonyKey.MOVIE, Edge.RELEASE))
-        assertEquals(listOf("Camera", "Android", "Desktop"), calls)
-        assertTrue(combined.summary().contains("Partial success"))
-        completion[0](TargetDelivery.sent("Photo requested"))
-        assertEquals(0, confirmations)
+        assertEquals(1, dispatches)
 
-        desktopReady = true
-        coordinator.accept(SonyEvent(SonyKey.MOVIE, Edge.PRESS))
-        completion[0](TargetDelivery.failed("Old camera result"))
-        assertEquals(TargetDelivery.State.WAITING, combined.results[CombinedDispatch.Target.CAMERA]?.state)
-        assertEquals(0, confirmations)
-        completion[1](TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "Shutter acknowledged"))
-        assertEquals(TargetDelivery.State.ACKNOWLEDGED, combined.results[CombinedDispatch.Target.CAMERA]?.state)
-        completion[1](TargetDelivery.sent("Duplicate result"))
-        assertEquals(1, confirmations)
-
-        combined.clear()
-        completion[1](TargetDelivery.failed("Late result"))
-        assertTrue(combined.results.isEmpty())
+        coordinator.preview(SonyEvent(SonyKey.MOVIE, Edge.PRESS)) { _, action, _ -> previews += action }
+        assertEquals(listOf("Combined actions"), previews)
+        assertEquals(1, dispatches)
     }
-
 
     @Test fun desktopUsesItsOwnMappingsAndOnlyOneRoutePerPress() {
         val camera = DjiSession(1, ByteArray(6), { 100L }, { _, _ -> error("Camera route received media input") }, {}, {})

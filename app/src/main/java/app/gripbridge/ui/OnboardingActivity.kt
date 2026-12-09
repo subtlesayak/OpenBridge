@@ -37,13 +37,13 @@ class OnboardingActivity : OpenGripActivity() {
             "Start with one input and one action. Save a routine when you want one press to do more.",
             R.drawable.ic_remote),
         PRIVACY("Your setup stays with you",
-            "Pairings and credentials stay on this phone. You can export your mappings and routines as a profile file.",
+            "A profile file carries one profile’s assignments and routines. Pairings and credentials stay on this phone.",
             R.drawable.ic_share),
         PERMISSIONS("Choose what to allow",
             "Grant access for the features you want to use. You can change these choices later.",
             R.drawable.ic_settings),
         START("Set up your first input",
-            "Choose a device to get started, or import a saved profile and reconnect its devices.",
+            "Choose a device, test its controls, and assign your first action.",
             R.drawable.ic_play)
     }
 
@@ -174,12 +174,12 @@ class OnboardingActivity : OpenGripActivity() {
             }, 16)
             Page.OVERVIEW -> {
                 info("Devices", "Connect inputs and set up outputs such as a camera or media player.")
-                info("Remote", "Assign buttons, switch profiles, and build routines.")
-                info("Sessions", "Record a ride and export its route and highlights.")
-                info("Settings", "Test a button without sending its action, choose a confirmation sound, or open Cameraderie.")
+                info("Assignments", "Choose what each control does and switch between profiles.")
+                info("Routines", "Save a set of actions you can run together.")
+                info("Settings", "Test a button, choose a confirmation sound, or open Ride sessions.")
             }
             Page.PRIVACY -> {
-                info("Profile files", "Imported profiles stay inactive until you select them. Reassign destinations on the new phone before using them.")
+                info("Profile files", "Select an imported profile in Assignments, then use Restore imported assignments to choose the devices on this phone.")
                 val credits = ui.card(body, "Credits and licenses")
                 ui.add(credits, ui.text("See the projects and libraries OpenBridge uses.", secondary = true))
                 ui.add(credits, ui.action("About OpenBridge") {
@@ -188,8 +188,7 @@ class OnboardingActivity : OpenGripActivity() {
             }
             Page.PERMISSIONS -> buildPermissions()
             Page.START -> {
-                ui.add(body, ui.action("Set up Sony grip and DJI camera", primary = true) { finishTour(SONY_DJI) }, 16)
-                ui.add(body, ui.action("Choose a device") { finishTour(CONNECT) }, 8)
+                ui.add(body, ui.action("Choose a device", primary = true) { finishTour(CONNECT) }, 16)
                 ui.add(body, ui.action("Import a profile") { finishTour(IMPORT) }, 8)
             }
         }
@@ -247,7 +246,6 @@ class OnboardingActivity : OpenGripActivity() {
         const val COMPLETE = "onboarding_complete"
         const val DESTINATION = "onboarding_destination"
         const val CONNECT = "connect"
-        const val SONY_DJI = "sony_dji"
         const val IMPORT = "import"
         const val EXPLORE = "explore"
     }

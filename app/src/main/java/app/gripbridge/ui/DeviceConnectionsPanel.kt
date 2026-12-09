@@ -20,15 +20,12 @@ internal class DeviceConnectionsPanel(
     inputs: LinearLayout,
     outputs: LinearLayout,
     private val bridge: () -> BridgeService?,
-    setupWatch: () -> Unit,
     chooseComputer: () -> Unit,
     computerPairing: () -> Unit,
     choosePlayer: () -> Unit,
     startBridge: () -> Unit,
     testGadgetbridge: () -> Unit,
 ) {
-    private val watchCard = ui.card(inputs, "Casio watch")
-    private val watchStatus = ui.statusRow(watchCard, "Watch listener")
     private val gadgetbridge = GadgetbridgePanel(activity, ui, bridge, startBridge, testGadgetbridge)
     private val gadgetbridgeCard = ui.card(inputs, "Gadgetbridge watch")
     private val gadgetbridgeStatus = ui.text("", secondary = true)
@@ -39,16 +36,16 @@ internal class DeviceConnectionsPanel(
     private val computerStatus = ui.statusRow(desktopCard, "Bluetooth link")
     private val desktopLink = ui.action("Connect computer") {
         bridge()?.let { service ->
-            if (service.desktopConnected || service.desktopConnecting) service.disconnectDesktop()
-            else service.connectDesktop(manualControls = true)
+            val ref = service.desktopProfileRef ?: return@let
+            val ok = if (ref == service.desktopHostRef) service.disconnectDesktopOutput(ref)
+                else service.connectDesktopOutput(ref)
+            if (!ok) Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_LONG).show()
         }
     }
-    private val computerMediaControls = ui.column().apply { visibility = View.GONE }
     private val obsCard = ui.card(outputs, "OBS Studio")
     private val obsStatus = ui.statusRow(obsCard, "WebSocket endpoint")
     private val obs = ObsPanel(activity, ui, obsCard, bridge)
     private val microphone = MicUsbPanel(activity, ui, outputs, bridge)
-    val watchSetupView get() = watchCard.parent as View
     val gadgetbridgeSetupView get() = gadgetbridgeCard.parent as View
     val computerSetupView get() = desktopCard.parent as View
     val phoneAudioSetupView get() = phoneCard.parent as View
@@ -56,22 +53,18 @@ internal class DeviceConnectionsPanel(
     val microphoneSetupView get() = microphone.setupView
 
     init {
-        ui.add(watchCard, ui.action("Manage Casio watch", onClick = setupWatch), 8)
         ui.add(gadgetbridgeCard, gadgetbridgeStatus)
         ui.add(gadgetbridgeCard, ui.action("Manage Gadgetbridge watch", onClick = gadgetbridge::configure), 8)
 
         ui.row(phoneCard, ui.action("Choose player", onClick = choosePlayer),
             ui.action("Phone audio devices", onClick = ::configurePhoneAudio))
         ui.add(phoneCard, mediaAccess, 8)
-        addMediaControls(phoneCard, computer = false)
-        ui.row(desktopCard, ui.action("Choose computer", onClick = chooseComputer), desktopLink)
+        addPhoneMediaControls()
+        ui.row(desktopCard, ui.action("Choose profile computer", onClick = chooseComputer), desktopLink)
         ui.add(desktopCard, ui.action("Computer pairing", onClick = computerPairing), 8)
-        addMediaControls(computerMediaControls, computer = true)
-        ui.add(desktopCard, computerMediaControls)
     }
 
-    private fun addMediaControls(card: LinearLayout, computer: Boolean) {
-        val destination = if (computer) "Computer media" else "Phone media"
+    private fun addPhoneMediaControls() {
         val controls = listOf(
             "Play or pause" to MediaMappingAction.PLAY_PAUSE,
             "Mute" to MediaMappingAction.MUTE,
@@ -82,41 +75,44 @@ internal class DeviceConnectionsPanel(
         ).map { (label, action) ->
             ui.action(label) {
                 val service = bridge() ?: return@action
-                val delivery = service.pressMediaControl(action, computer)
+                val delivery = service.pressPhoneMediaControl(action)
                 Toast.makeText(activity, delivery.detail, Toast.LENGTH_SHORT).show()
             }.apply {
-                contentDescription = "$destination, $label"
+                contentDescription = "Phone media, $label"
             }
         }
-        controls.chunked(2).forEach { (first, second) -> ui.row(card, first, second) }
+        controls.chunked(2).forEach { (first, second) -> ui.row(phoneCard, first, second) }
     }
 
-    fun render(service: BridgeService, showMicrophone: Boolean) {
-        watchStatus.update(service.casioListenerState)
+    fun render(service: BridgeService, content: View?) {
         gadgetbridgeStatus.update(gadgetbridge.setupStatus(service))
         playerStatus.update(service.mediaTarget?.let(service::mediaTargetLabel) ?: "No player selected")
         mediaAccess.visibility = if (service.mediaAccessGranted) View.GONE else View.VISIBLE
+        val profileComputer = service.desktopProfileRef
         computerStatus.update(when {
             service.desktopNeedsAssignment -> "Reassign computer"
-            service.desktopAddress == null -> "No computer selected"
+            profileComputer == null -> "No profile computer selected"
+            service.desktopProfileNeedsAdding -> "${service.desktopTargetLabel} · Add again in Devices"
+            service.desktopProfileConnected -> "${service.desktopTargetLabel} · Connected"
+            service.desktopProfileConnecting -> "${service.desktopTargetLabel} · Connecting"
             !service.active -> "${service.desktopName ?: "Selected computer"} · Bridge off"
-            else -> service.desktopStatus
+            else -> "${service.desktopTargetLabel} · ${service.desktopStatusFor(profileComputer) ?: "Disconnected"}"
         })
         desktopLink.update(when {
-            service.desktopConnected -> "Disconnect"
-            service.desktopConnecting -> "Cancel connection"
+            service.desktopProfileConnected -> "Disconnect"
+            service.desktopProfileConnecting -> "Cancel connection"
+            service.desktopHostRef != null -> "Switch connection"
             else -> "Connect"
         })
-        desktopLink.isEnabled = service.active && service.desktopAddress != null
+        desktopLink.isEnabled = service.active && profileComputer != null && !service.desktopProfileNeedsAdding
         desktopLink.visibility = if (desktopLink.isEnabled) View.VISIBLE else View.GONE
-        computerMediaControls.visibility = if (service.desktopConnected) View.VISIBLE else View.GONE
         obsStatus.update(when {
             service.obsAddress == null -> "No connection configured"
-            service.obsPermissionRequired -> "Local network access needed"
+            service.localNetworkPermissionRequired -> "Local network access needed"
             else -> "Configured · connects on request"
         })
         obs.render(service)
-        microphone.showSetup(showMicrophone)
+        microphone.showSetup(content === microphone.setupView)
     }
 
     fun configureGadgetbridge() = gadgetbridge.configure()
@@ -124,16 +120,18 @@ internal class DeviceConnectionsPanel(
     fun connectGamepadOrKeyboard() {
         MaterialAlertDialogBuilder(activity).setTitle("Connect a gamepad or keyboard")
             .setMessage("Plug in a USB controller or put your Bluetooth device into pairing mode and select it in Android. Then return to OpenBridge and test a button.")
-            .setPositiveButton("Bluetooth settings") { _, _ -> openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) }
+            .setPositiveButton("Bluetooth settings") { _, _ -> openBluetoothSettings() }
             .setNegativeButton("Close", null).show()
     }
+
+    fun openBluetoothSettings() = openSettings(Settings.ACTION_BLUETOOTH_SETTINGS)
 
     fun configurePhoneAudio() {
         val service = bridge() ?: return
         val dialog = MaterialAlertDialogBuilder(activity)
             .setTitle("Phone audio devices")
             .setMessage("Checking connected devices…")
-            .setNeutralButton("Bluetooth settings") { _, _ -> openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) }
+            .setNeutralButton("Bluetooth settings") { _, _ -> openBluetoothSettings() }
             .setPositiveButton("Done", null)
             .show()
         service.loadPhoneAudioDevices { devices ->

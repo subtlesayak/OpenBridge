@@ -43,6 +43,7 @@ internal class AndroidBleInspector(context: Context) {
 
     val nearby get() = devices.values.toList()
     val scanning get() = stopScanner != null
+    val inspecting get() = gatt != null
     var status = ""
         private set
     var characteristics = emptyList<BluetoothGattCharacteristic>()
@@ -105,14 +106,17 @@ internal class AndroidBleInspector(context: Context) {
 
     @Suppress("DEPRECATION")
     fun inspect(device: Observation) {
+        if (inspecting) return
         stopScan("Connecting to read service details…")
+        characteristics = emptyList()
+        received.clear()
         selected = device
         val connection = runCatching {
             device.result.device.connectGatt(app, false, callback, BluetoothDevice.TRANSPORT_LE)
         }.getOrNull()
         gatt = connection
         if (connection == null) {
-            status = "Couldn’t open a Bluetooth connection."
+            finishConnection("Couldn’t open a Bluetooth connection.")
             return
         }
         handler.postDelayed(connectTimeout, 12_000)
@@ -232,10 +236,16 @@ internal class AndroidBleInspector(context: Context) {
         status = message
     }
 
+    fun disconnect() {
+        if (inspecting) finishConnection("Disconnected from the device.")
+    }
+
     fun close() {
         stopScan()
         finishConnection("")
         devices.clear()
+        characteristics = emptyList()
+        received.clear()
     }
 
     private companion object {

@@ -45,27 +45,67 @@ internal enum class MicrophoneAction(val capability: ActionCapability, val clipp
 
 /** Remembers computers independently of which saved profile selects them. */
 internal class SavedComputers(
-    private val read: () -> Map<String, String>,
-    private val writeChanges: (Map<String, String>) -> Unit,
+    private val read: () -> Map<String, String?>,
+    private val writeChanges: (Map<String, String?>) -> Boolean,
 ) {
     constructor(preferences: SharedPreferences) : this(
         read = {
-            preferences.all.mapNotNull { (address, name) -> (name as? String)?.let { address to it } }.toMap()
+            preferences.all.mapNotNull { (address, value) ->
+                when (value) {
+                    is String -> address to value
+                    false -> address to null
+                    else -> null
+                }
+            }.toMap()
         },
         writeChanges = { changes ->
+            val previous = preferences.all
             val edit = preferences.edit()
-            for ((address, name) in changes) edit.putString(address, name)
-            edit.apply()
+            for ((address, name) in changes) {
+                // Keep an explicit record so profile migration cannot restore a forgotten computer.
+                if (name == null) edit.putBoolean(address, false) else edit.putString(address, name)
+            }
+            val saved = edit.commit()
+            if (!saved) {
+                // A failed commit can still update the in-memory values.
+                val restore = preferences.edit()
+                for (address in changes.keys) {
+                    when (val value = previous[address]) {
+                        is String -> restore.putString(address, value)
+                        false -> restore.putBoolean(address, false)
+                        else -> restore.remove(address)
+                    }
+                }
+                restore.apply()
+            }
+            saved
         },
     )
 
+    fun remember(address: String, label: String): Boolean {
+        val ref = MediaAssignmentRouting.computerRef(address) ?: return false
+        return read()[ref.localId] == label || writeChanges(mapOf(ref.localId to label))
+    }
+
+    fun forget(ref: DeviceRef): Boolean {
+        require(ref.adapter == MediaEndpointKind.COMPUTER.adapter)
+        return writeChanges(mapOf(ref.localId to null))
+    }
+
+    fun isForgotten(ref: DeviceRef): Boolean {
+        val saved = read()
+        return saved.containsKey(ref.localId) && saved[ref.localId] == null
+    }
+
     fun reconcile(selections: Map<String, String>): List<DeviceRegistration> {
         val saved = read()
-        val changes = selections.mapNotNull { (address, name) ->
+        val migrated = selections.mapNotNull { (address, name) ->
             MediaAssignmentRouting.computerRef(address)?.localId?.let { it to name }
-        }.toMap().filter { (address, name) -> saved[address] != name }
-        if (changes.isNotEmpty()) writeChanges(changes)
-        return (saved + changes).mapNotNull { (address, name) -> MediaAssignmentRouting.computer(address, name) }
+        }.toMap().filterKeys { it !in saved }
+        if (migrated.isNotEmpty()) writeChanges(migrated)
+        return (saved + migrated).mapNotNull { (address, name) ->
+            name?.let { MediaAssignmentRouting.computer(address, it) }
+        }
     }
 }
 
@@ -84,7 +124,5 @@ internal class SavedMicrophone(private val preferences: SharedPreferences) {
         return SavedOutputDevices.microphone(key, label)
     }
 
-    fun forget(ref: DeviceRef) {
-        if (registration()?.ref == ref) preferences.edit().clear().apply()
-    }
+    fun forget(ref: DeviceRef): Boolean = registration()?.ref != ref || preferences.edit().clear().commit()
 }

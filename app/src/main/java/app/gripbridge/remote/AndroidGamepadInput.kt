@@ -6,30 +6,59 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import app.gripbridge.core.GamepadPressGate
 import app.gripbridge.core.GamepadStick
 import app.gripbridge.core.GamepadPressGate.Channel
 import app.gripbridge.core.PadButton
+import app.gripbridge.interop.Control
+import app.gripbridge.interop.ControlId
+import app.gripbridge.interop.Gesture
+import app.gripbridge.interop.PressGestures
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal class AndroidGamepadInput(
     private val manager: InputManager,
-    private val button: (String, String, PadButton, Long) -> Unit,
+    private val handler: Handler,
+    private val button: (String, String, PadButton, Gesture, Long) -> Unit,
     private val intercept: (String, PadButton) -> Boolean,
+    private val keyboardKey: (String, String, Control, Gesture, Long) -> Unit,
+    private val interceptKeyboardKey: (String, ControlId) -> Boolean,
+    private val keyGestures: (String, ControlId) -> Set<Gesture>,
+    private val syncScope: () -> Unit,
     private val observe: (descriptor: String, detail: String) -> Unit,
-    private val disconnected: () -> Unit,
+    private val connectionChanged: (String) -> Unit,
+    private val capabilitiesChanged: () -> Unit,
 ) : InputManager.InputDeviceListener {
-    private val gate = GamepadPressGate()
+    private data class PhysicalKey(
+        val deviceId: Int,
+        val descriptor: String,
+        val name: String,
+        val button: PadButton?,
+        val keyboard: Control?,
+    )
+
+    private val gate = GamepadPressGate<ControlId>()
+    private val presses = PressGestures<PhysicalKey>(ViewConfiguration.getDoubleTapTimeout().toLong(),
+        ViewConfiguration.getLongPressTimeout().toLong())
+    private val expirePresses = Runnable {
+        syncScope()
+        presses.expire(SystemClock.uptimeMillis()).forEach(::publishPress)
+        scheduleExpiry()
+    }
     private val devices = mutableMapOf<Int, String>()
     private val motion = mutableMapOf<Int, Set<PadButton>>()
     private val axes = mutableMapOf<Int, String>()
     private var focused = false
     private var cutoverAt = SystemClock.uptimeMillis()
 
-    fun register(handler: Handler) = manager.registerInputDeviceListener(this, handler)
+    fun register() = manager.registerInputDeviceListener(this, handler)
 
-    fun close() = manager.unregisterInputDeviceListener(this)
+    fun close() {
+        clearPresses()
+        manager.unregisterInputDeviceListener(this)
+    }
 
     fun connected(descriptor: String): Boolean = connectedControls(manager).any { it.descriptor == descriptor }
 
@@ -44,22 +73,46 @@ internal class AndroidGamepadInput(
         cutoverAt = maxOf(cutoverAt, at)
         gate.cutover()
         axes.clear()
+        clearPresses()
     }
 
-    override fun onInputDeviceAdded(deviceId: Int) = Unit
+    private fun clearPresses() {
+        presses.clear()
+        handler.removeCallbacks(expirePresses)
+    }
+
+    private fun scheduleExpiry() {
+        handler.removeCallbacks(expirePresses)
+        presses.nextDeadline?.let { handler.postAtTime(expirePresses, it) }
+    }
+
+    private fun publishPress(activation: PressGestures.Activation<PhysicalKey>) {
+        syncScope()
+        val (key, gesture, atMs) = activation
+        if (!focused || atMs < cutoverAt) return
+        key.button?.let { button(key.name, key.descriptor, it, gesture, atMs) }
+        key.keyboard?.let { keyboardKey(key.name, key.descriptor, it, gesture, atMs) }
+    }
+
+    override fun onInputDeviceAdded(deviceId: Int) = capabilitiesChanged()
     override fun onInputDeviceChanged(deviceId: Int) = onInputDeviceRemoved(deviceId)
     override fun onInputDeviceRemoved(deviceId: Int) {
-        val device = devices.remove(deviceId) ?: return
-        // Retain held keys under their descriptor across radio reconnects.
-        for (direction in motion.remove(deviceId).orEmpty()) {
-            gate.update(device, direction, Channel.HAT, false, SystemClock.uptimeMillis(), false)
+        presses.clear { it.deviceId == deviceId }
+        scheduleExpiry()
+        val device = devices.remove(deviceId)
+        if (device != null) {
+            // Retain held keys under their descriptor across radio reconnects.
+            for (direction in motion.remove(deviceId).orEmpty()) {
+                gate.update(device, ControlId(direction.name), Channel.HAT, false, SystemClock.uptimeMillis(), false)
+            }
+            gate.cutover(device)
+            axes.remove(deviceId)
+            connectionChanged(device)
         }
-        gate.cutover(device)
-        axes.remove(deviceId)
-        disconnected()
+        capabilitiesChanged()
     }
 
-    fun key(event: KeyEvent, learning: Boolean): Boolean {
+    fun key(event: KeyEvent, learning: Boolean, editingText: Boolean): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
         val device = event.device?.takeUnless(InputDevice::isVirtual) ?: return false
         val gamepadEvent = device.gamepad() != null && (
@@ -68,16 +121,19 @@ internal class AndroidGamepadInput(
         val fallback = event.flags and KeyEvent.FLAG_FALLBACK != 0
         val directionalRemoteEvent = device.directionalRemote() &&
             (event.isFromSource(InputDevice.SOURCE_DPAD) || event.isFromSource(InputDevice.SOURCE_KEYBOARD))
+        val keyboardEvent = device.externalKeyboard() && event.isFromSource(InputDevice.SOURCE_KEYBOARD)
         if (fallback && (!(gamepadEvent || directionalRemoteEvent) || event.isFromSource(InputDevice.SOURCE_JOYSTICK))) return false
         val key = buttonKeys[event.keyCode]?.takeIf { gamepadEvent }
             ?: directionalKeys[event.keyCode]?.takeIf { directionalRemoteEvent }
-            ?: keyboardKeys[event.keyCode]?.takeIf {
-                device.externalKeyboard() && event.isFromSource(InputDevice.SOURCE_KEYBOARD)
-            }
+            ?: keyboardKeys[event.keyCode]?.takeIf { keyboardEvent }
             ?: remoteKeyboardKeys[event.keyCode]?.takeIf {
                 device.nonAlphabeticKeyboard() && event.isFromSource(InputDevice.SOURCE_KEYBOARD)
             }
-        if (key == null) {
+        val externalKeyEvent = keyboardEvent ||
+            (device.externalKeyboard() && event.isFromSource(InputDevice.SOURCE_DPAD))
+        val keyboard = if (key == null && externalKeyEvent && !fallback) AndroidKeyboardControls[event.keyCode] else null
+        val control = key?.let { ControlId(it.name) } ?: keyboard?.id
+        if (control == null) {
             if (gamepadEvent && learning && focused && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
                 KeyEvent.isGamepadButton(event.keyCode))
                 observe(device.descriptor, "${device.name} · ${KeyEvent.keyCodeToString(event.keyCode)} · Observed")
@@ -85,10 +141,25 @@ internal class AndroidGamepadInput(
         }
         devices[event.deviceId] = device.descriptor
         val down = event.action == KeyEvent.ACTION_DOWN
-        val fresh = focused && event.repeatCount == 0 && event.downTime >= cutoverAt
-        val consumed = focused && gate.interceptKey(device.descriptor, key, down, fresh) { intercept(device.descriptor, key) }
-        if (gate.update(device.descriptor, key, Channel.KEY, down, event.eventTime, fresh))
-            button(device.name, device.descriptor, key, event.eventTime)
+        val fresh = focused && event.repeatCount == 0 && event.downTime >= cutoverAt &&
+            (keyboard == null || (!editingText && event.hasNoModifiers()))
+        var gestures = emptySet<Gesture>()
+        val consumed = focused && gate.interceptKey(device.descriptor, control, down, fresh) {
+            if (!fallback) gestures = keyGestures(device.descriptor, control)
+            gestures.isNotEmpty() ||
+                if (key != null) intercept(device.descriptor, key) else interceptKeyboardKey(device.descriptor, control)
+        }
+        val admitted = gate.update(device.descriptor, control, Channel.KEY, down, event.eventTime, fresh)
+        val physical = PhysicalKey(device.id, device.descriptor, device.name, key, keyboard)
+        if (admitted && (key != null || consumed)) {
+            presses.down(physical, event.eventTime, gestures).forEach(::publishPress)
+            scheduleExpiry()
+        } else if (!down && consumed && !fallback) {
+            val canceled = event.isCanceled || event.eventTime < cutoverAt ||
+                (keyboard != null && (editingText || !event.hasNoModifiers()))
+            presses.up(physical, event.eventTime, canceled)?.let(::publishPress)
+            scheduleExpiry()
+        }
         return consumed
     }
 
@@ -117,10 +188,10 @@ internal class AndroidGamepadInput(
         val consumed = focused && (learning || (previous + current).any { intercept(device.descriptor, it) })
         val fresh = focused && event.eventTime >= cutoverAt
         for (direction in previous - current)
-            gate.update(device.descriptor, direction, Channel.HAT, false, event.eventTime, fresh)
+            gate.update(device.descriptor, ControlId(direction.name), Channel.HAT, false, event.eventTime, fresh)
         for (direction in current - previous) {
-            if (gate.update(device.descriptor, direction, Channel.HAT, true, event.eventTime, fresh))
-                button(device.name, device.descriptor, direction, event.eventTime)
+            if (gate.update(device.descriptor, ControlId(direction.name), Channel.HAT, true, event.eventTime, fresh))
+                button(device.name, device.descriptor, direction, Gesture.ACTIVATE, event.eventTime)
         }
         if (learning && fresh && current.isEmpty() && previous.isEmpty()) {
             val sample = observedAxes.mapNotNull { axis ->
@@ -145,7 +216,20 @@ internal class AndroidGamepadInput(
                 .filter { it.gamepad() != null || it.directionalRemote() || it.externalKeyboard() }
                 .sortedBy { it.name }.toList()
 
-        internal fun supportedButtons(device: InputDevice): List<PadButton> = buildList {
+        internal data class ButtonCapabilities(val keys: Set<PadButton>, val axes: Set<PadButton>) {
+            val buttons get() = keys + axes
+            val gestureButtons get() = keys - axes
+        }
+
+        internal fun supportedButtons(device: InputDevice): Set<PadButton> = buttonCapabilities(device).buttons
+
+        internal fun buttonCapabilities(device: InputDevice): ButtonCapabilities {
+            val keys = reportedButtons(device)
+            val axes = if (device.gamepad() != null) reportedAxes(device) else emptySet()
+            return ButtonCapabilities(keys, axes)
+        }
+
+        private fun reportedButtons(device: InputDevice): Set<PadButton> = buildSet {
             fun addKeys(keys: Map<Int, PadButton>) {
                 val keyCodes = keys.keys.toIntArray()
                 val present = device.hasKeys(*keyCodes)
@@ -154,19 +238,31 @@ internal class AndroidGamepadInput(
             if (device.externalKeyboard()) addKeys(keyboardKeys)
             if (device.nonAlphabeticKeyboard()) addKeys(remoteKeyboardKeys)
             if (device.directionalRemote()) addKeys(directionalKeys)
-            if (device.gamepad() != null) {
-                addKeys(buttonKeys)
-                fun reports(axis: Int) = device.getMotionRange(axis, InputDevice.SOURCE_JOYSTICK) != null
-                if (reports(MotionEvent.AXIS_HAT_X)) addAll(listOf(PadButton.LEFT, PadButton.RIGHT))
-                if (reports(MotionEvent.AXIS_HAT_Y)) addAll(listOf(PadButton.UP, PadButton.DOWN))
-                if (reports(MotionEvent.AXIS_X)) addAll(listOf(PadButton.LEFT_STICK_LEFT, PadButton.LEFT_STICK_RIGHT))
-                if (reports(MotionEvent.AXIS_Y)) addAll(listOf(PadButton.LEFT_STICK_UP, PadButton.LEFT_STICK_DOWN))
-                if (reports(MotionEvent.AXIS_Z)) addAll(listOf(PadButton.RIGHT_STICK_LEFT, PadButton.RIGHT_STICK_RIGHT))
-                if (reports(MotionEvent.AXIS_RZ)) addAll(listOf(PadButton.RIGHT_STICK_UP, PadButton.RIGHT_STICK_DOWN))
-                if (reports(MotionEvent.AXIS_LTRIGGER) || reports(MotionEvent.AXIS_BRAKE)) add(PadButton.L2)
-                if (reports(MotionEvent.AXIS_RTRIGGER) || reports(MotionEvent.AXIS_GAS)) add(PadButton.R2)
+            if (device.gamepad() != null) addKeys(buttonKeys)
+        }
+
+        private fun reportedAxes(device: InputDevice): Set<PadButton> = buildSet {
+            fun reports(axis: Int) = device.getMotionRange(axis, InputDevice.SOURCE_JOYSTICK) != null
+            if (reports(MotionEvent.AXIS_HAT_X)) addAll(listOf(PadButton.LEFT, PadButton.RIGHT))
+            if (reports(MotionEvent.AXIS_HAT_Y)) addAll(listOf(PadButton.UP, PadButton.DOWN))
+            if (reports(MotionEvent.AXIS_X)) addAll(listOf(PadButton.LEFT_STICK_LEFT, PadButton.LEFT_STICK_RIGHT))
+            if (reports(MotionEvent.AXIS_Y)) addAll(listOf(PadButton.LEFT_STICK_UP, PadButton.LEFT_STICK_DOWN))
+            if (reports(MotionEvent.AXIS_Z)) addAll(listOf(PadButton.RIGHT_STICK_LEFT, PadButton.RIGHT_STICK_RIGHT))
+            if (reports(MotionEvent.AXIS_RZ)) addAll(listOf(PadButton.RIGHT_STICK_UP, PadButton.RIGHT_STICK_DOWN))
+            if (reports(MotionEvent.AXIS_LTRIGGER) || reports(MotionEvent.AXIS_BRAKE)) add(PadButton.L2)
+            if (reports(MotionEvent.AXIS_RTRIGGER) || reports(MotionEvent.AXIS_GAS)) add(PadButton.R2)
+        }
+
+        internal fun supportedKeyboardKeys(device: InputDevice): Set<Int> {
+            if (!device.externalKeyboard()) return emptySet()
+            val reserved = buildSet {
+                addAll(keyboardKeys.keys)
+                if (device.nonAlphabeticKeyboard()) addAll(remoteKeyboardKeys.keys)
+                if (device.directionalRemote()) addAll(directionalKeys.keys)
+                if (device.gamepad() != null) addAll(buttonKeys.keys)
             }
-        }.distinct()
+            return AndroidKeyboardControls.reportedKeys(device, reserved)
+        }
 
         private fun InputDevice.externalKeyboard() =
             !isVirtual && isExternal && supportsSource(InputDevice.SOURCE_KEYBOARD)

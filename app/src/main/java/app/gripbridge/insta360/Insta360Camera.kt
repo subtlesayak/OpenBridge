@@ -27,9 +27,9 @@ import java.util.concurrent.TimeUnit
 /** Insta360 OSC over a user-joined camera hotspot. Every socket stays on that Wi-Fi link. */
 internal class Insta360Camera(
     private val connectivity: ConnectivityManager,
-    private val onVerifiedConnection: () -> Unit,
+    private val onConnectionChanged: () -> Unit,
 ) : AutoCloseable {
-    private data class Link(val network: Network, val client: OkHttpClient, val key: String)
+    private class Link(val client: OkHttpClient, val key: String, val networkAvailable: () -> Boolean)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private var operation: Operation? = null
@@ -38,7 +38,8 @@ internal class Insta360Camera(
         get() = if (link != null && key == null) "Camera Wi-Fi disconnected. Rejoin the X4’s Wi-Fi."
             else field
         private set
-    val key get() = link?.takeIf { onCameraNetwork(it.network) }?.key
+    val key get() = link?.takeIf { it.networkAvailable() }?.key
+    val connectionToken: Any? get() = link
     val busy get() = operation != null
     var readyAtNanos = 0L
         private set
@@ -51,13 +52,13 @@ internal class Insta360Camera(
 
     fun connect(acceptCamera: (String) -> Boolean) {
         if (busy) return
-        link = null
+        disconnect()
         status = "Checking Insta360 X4…"
         verifyCamera(acceptCamera) { result ->
             link = result.getOrNull()
             if (link != null) {
                 readyAtNanos = SystemClock.elapsedRealtimeNanos()
-                onVerifiedConnection()
+                onConnectionChanged()
                 status = "Insta360 X4 connected"
             } else {
                 status = result.exceptionOrNull()?.message ?: "Couldn’t verify the X4 connection."
@@ -110,7 +111,7 @@ internal class Insta360Camera(
         }) { result ->
             finish(result.mapCatching { identity ->
                 if (!onCameraNetwork(network)) throw IOException("Camera Wi-Fi disconnected.")
-                Link(network, client, identity)
+                Link(client, identity) { onCameraNetwork(network) }
             }.onFailure {
                 client.connectionPool.evictAll()
             })
@@ -209,8 +210,13 @@ internal class Insta360Camera(
 
     fun disconnect() {
         cancel()
+        val previous = link
         link = null
         status = "Insta360 X4 disconnected."
+        if (previous != null) {
+            previous.client.connectionPool.evictAll()
+            onConnectionChanged()
+        }
     }
 
     override fun close() {

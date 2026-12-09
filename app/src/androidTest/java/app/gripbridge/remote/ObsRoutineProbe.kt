@@ -1,5 +1,6 @@
 package app.gripbridge.remote
 
+import app.gripbridge.interop.RoutineStepPolicy
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,7 +14,6 @@ import android.os.SystemClock
 import app.gripbridge.BridgeService
 import app.gripbridge.MainActivity
 import app.gripbridge.NativeChecks
-import app.gripbridge.core.MacroStepPolicy
 import app.gripbridge.core.MediaMappingAction
 import app.gripbridge.core.PadAction
 import app.gripbridge.core.PadButton
@@ -83,7 +83,7 @@ class ObsRoutineProbe {
                         order = RoutineOrder.OBS_FIRST.steps,
                         cameraEnabled = false,
                         obsRecording = true,
-                        obs = MacroStepPolicy(4, continueOnFailure),
+                        obs = RoutineStepPolicy(4, continueOnFailure),
                         phoneAction = MediaMappingAction.PLAY,
                     )))
                     if (take == TakeMacro.START) {

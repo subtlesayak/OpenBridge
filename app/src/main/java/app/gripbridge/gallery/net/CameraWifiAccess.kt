@@ -5,13 +5,14 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import app.gripbridge.net.LocalNetworkAccess
 import app.gripbridge.ui.openAppPermissionSettings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
 internal object CameraWifiAccess {
     fun required(sdk: Int, targetSdk: Int): List<String> = buildList {
         add(if (sdk >= 33) Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION)
-        if (sdk >= 37 && targetSdk >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        addAll(LocalNetworkAccess.required(sdk, targetSdk))
     }
 
     fun missing(context: Context): List<String> =
@@ -49,7 +50,7 @@ internal object CameraWifiAccess {
 
     private fun explanation(missing: List<String>): String = when {
         Manifest.permission.ACCESS_LOCAL_NETWORK in missing ->
-            "Allow Nearby devices access so OpenBridge can reach the camera on its local Wi-Fi network."
+            "Allow Local network access so OpenBridge can reach the camera on Wi-Fi."
         Manifest.permission.ACCESS_FINE_LOCATION in missing ->
             "Android 12 requires precise Location permission to join the camera’s Wi-Fi."
         else -> "Allow Nearby devices access so OpenBridge can join the camera’s Wi-Fi."

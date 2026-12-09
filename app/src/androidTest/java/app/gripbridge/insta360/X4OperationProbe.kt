@@ -1,9 +1,10 @@
 package app.gripbridge.insta360
 
+import app.gripbridge.interop.RoutineStepPolicy
+import app.gripbridge.interop.RoutineRunner
+import app.gripbridge.interop.toActionReceipt
 import android.os.SystemClock
-import app.gripbridge.core.MacroStepPolicy
 import app.gripbridge.core.ShootingMode
-import app.gripbridge.core.TakeMacroRunner
 import app.gripbridge.core.TargetDelivery
 import com.google.gson.JsonPrimitive
 import java.io.IOException
@@ -34,13 +35,13 @@ class X4OperationProbe {
             )
             var downstream = 0
             var success = false
-            val runner = TakeMacroRunner(SystemClock::elapsedRealtime) {}
-            val camera = TakeMacroRunner.Step("Insta360 X4", MacroStepPolicy(5, continueOnFailure)) { deadline, finish ->
-                finish(fixture.operation(deadline).deliver(key, "Confirmed") { it.capture("camera.takePicture") })
+            val runner = RoutineRunner(SystemClock::elapsedRealtime) {}
+            val camera = RoutineRunner.Step("Insta360 X4", RoutineStepPolicy(5, continueOnFailure)) { deadline, finish ->
+                finish(fixture.operation(deadline).deliver(key, "Confirmed") { it.capture("camera.takePicture") }.toActionReceipt())
             }
-            val speaker = TakeMacroRunner.Step("Computer media", MacroStepPolicy(5)) { _, finish ->
+            val speaker = RoutineRunner.Step("Computer media", RoutineStepPolicy(5)) { _, finish ->
                 downstream++
-                finish(TargetDelivery.sent("Play requested."))
+                finish(TargetDelivery.sent("Play requested.").toActionReceipt())
             }
 
             check(runner.start("Photo and music", listOf(camera, speaker), onSuccess = { success = true }))

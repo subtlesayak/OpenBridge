@@ -1,10 +1,9 @@
 package app.gripbridge.interop
 
 import app.gripbridge.core.MappingAction
-import app.gripbridge.core.TargetDelivery
 import app.gripbridge.core.label
 
-/** Projects the current camera mapping into the shared assignment engine. */
+/** Keeps action IDs stable for DJI mappings, profiles and routines. */
 internal object DjiAssignmentRouting {
     private val shutterByMode = ActionId("camera.shutter_by_mode")
     private val actionIds = mapOf(
@@ -17,10 +16,12 @@ internal object DjiAssignmentRouting {
         MappingAction.VIDEO_MODE to ActionId("camera.video_mode"),
     )
     private val mappings = actionIds.entries.associate { (mapping, id) -> id to mapping }
-    private val supportedActions = mappings.keys + shutterByMode
     val capabilities = DeviceCapabilities(actions = actionIds.map { (mapping, id) ->
         ActionCapability(id, mapping.label())
     } + ActionCapability(shutterByMode, "Shutter in current mode"))
+
+    fun actionId(mapping: MappingAction, modeAware: Boolean = false): ActionId? =
+        if (modeAware && mapping == MappingAction.CAPTURE_PHOTO) shutterByMode else actionIds[mapping]
 
     fun mapping(action: ActionId): MappingAction? =
         if (action == shutterByMode) MappingAction.CAPTURE_PHOTO else mappings[action]
@@ -34,31 +35,5 @@ internal object DjiAssignmentRouting {
             MappingAction.PHOTO_MODE, MappingAction.VIDEO_MODE -> true
             else -> false
         }
-    }
-
-    fun dispatch(
-        input: InputEvent,
-        mapping: MappingAction,
-        modeAware: Boolean,
-        camera: DeviceId,
-        send: (MappingAction, Boolean, InputEvent, (TargetDelivery) -> Unit) -> Unit,
-        onReceipt: (TargetDelivery) -> Unit,
-    ): AssignmentEngine.Outcome {
-        val action = if (modeAware) shutterByMode else actionIds.getValue(mapping)
-        val assignment = Assignment(input.trigger, listOf(Action(camera, action)))
-        val target = object : ActionEndpoint<TargetDelivery> {
-            override val actions = supportedActions
-
-            override fun execute(action: ActionId, input: InputEvent, onReceipt: (TargetDelivery) -> Unit) {
-                if (action == shutterByMode) {
-                    send(MappingAction.CAPTURE_PHOTO, true, input, onReceipt)
-                } else {
-                    send(mappings.getValue(action), false, input, onReceipt)
-                }
-            }
-        }
-        return AssignmentEngine<TargetDelivery> { id -> target.takeIf { id == camera } }
-            .route(input, listOf(assignment)) { _, receipt -> onReceipt(receipt) }
-            .single().outcome
     }
 }

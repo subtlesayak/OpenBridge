@@ -1,8 +1,6 @@
 package app.gripbridge.interop
 
 import app.gripbridge.core.ShootingMode
-import app.gripbridge.core.TargetDelivery
-import app.gripbridge.sony.SonyCapture
 
 internal enum class CameraOperation(val action: ActionId, val label: String) {
     PHOTO(ActionId("camera.capture_photo"), "Take photo"),
@@ -13,12 +11,6 @@ internal enum class CameraOperation(val action: ActionId, val label: String) {
     PRESET(ActionId("camera.apply_shooting_preset"), "Apply shooting preset");
 
     companion object {
-        fun from(capture: SonyCapture) = when (capture) {
-            SonyCapture.PHOTO -> PHOTO
-            SonyCapture.START -> START
-            SonyCapture.STOP -> STOP
-        }
-
         fun from(mode: ShootingMode) = when (mode) {
             ShootingMode.PHOTO -> PHOTO_MODE
             ShootingMode.VIDEO -> VIDEO_MODE
@@ -36,31 +28,13 @@ internal enum class WifiCameraKind(val adapter: AdapterId, val fallbackLabel: St
         (this == INSTA360 && expected == SavedOutputDevices.legacyX4)
 }
 
-internal object WifiCameraRouting {
-    val x4Operations = CameraOperation.entries.toSet()
+/** The selected identity is fixed before showing an Android permission prompt or QR scanner. */
+internal class WifiCameraSetupRequest(
+    private val kind: WifiCameraKind,
+    private val expected: DeviceRef?,
+    private val selectionIsCurrent: () -> Boolean,
+) {
+    val isCurrent get() = selectionIsCurrent()
 
-    fun dispatch(
-        input: InputEvent,
-        target: DeviceId,
-        connected: DeviceId?,
-        operation: CameraOperation,
-        supported: Set<CameraOperation>,
-        send: ((TargetDelivery) -> Unit) -> Unit,
-        onReceipt: (TargetDelivery) -> Unit,
-    ) {
-        val endpoint = object : ActionEndpoint<TargetDelivery> {
-            override val actions = supported.mapTo(mutableSetOf(), CameraOperation::action)
-            override fun execute(action: ActionId, input: InputEvent, onReceipt: (TargetDelivery) -> Unit) {
-                send(onReceipt)
-            }
-        }
-        val assignment = Assignment(input.trigger, listOf(Action(target, operation.action)))
-        val decision = AssignmentEngine<TargetDelivery> { id -> endpoint.takeIf { connected == id } }
-            .route(input, listOf(assignment)) { _, result -> onReceipt(result) }.single()
-        when (decision.outcome) {
-            AssignmentEngine.Outcome.UNAVAILABLE -> onReceipt(TargetDelivery.failed("Reconnect the assigned camera."))
-            AssignmentEngine.Outcome.UNSUPPORTED -> onReceipt(TargetDelivery.failed("This camera control is unavailable."))
-            else -> Unit
-        }
-    }
+    fun accepts(key: String): Boolean = expected == null || kind.matchesSaved(key, expected)
 }

@@ -40,7 +40,7 @@ class GamepadPressGateTest {
     }
 
     @Test fun mergesKeyAndHatAndSuppressesDelayedDuplicate() {
-        val gate = GamepadPressGate()
+        val gate = GamepadPressGate<PadButton>()
         val pad = "controller"
         val button = PadButton.UP
         assertTrue(gate.update(pad, button, KEY, true, 100, true))
@@ -66,7 +66,7 @@ class GamepadPressGateTest {
     }
 
     @Test fun analogAndDigitalTriggerRepresentationsDispatchOnePress() {
-        val gate = GamepadPressGate()
+        val gate = GamepadPressGate<PadButton>()
         val pad = "controller"
         val button = PadButton.L2
         assertTrue(gate.update(pad, button, HAT, true, 100, true))
@@ -78,7 +78,7 @@ class GamepadPressGateTest {
     }
 
     @Test fun cutoverRequiresReleaseAndRepeatCannotStartACommand() {
-        val gate = GamepadPressGate()
+        val gate = GamepadPressGate<PadButton>()
         val pad = "controller"
         val button = PadButton.L1
         assertTrue(gate.update(pad, button, KEY, true, 100, true))
@@ -92,7 +92,7 @@ class GamepadPressGateTest {
     }
 
     @Test fun focusLossRecoversMissingKeyReleaseAndKeepsHeldAxesBlocked() {
-        val gate = GamepadPressGate()
+        val gate = GamepadPressGate<PadButton>()
         val pad = "controller"
         assertTrue(gate.update(pad, PadButton.KEY_F1, KEY, true, 100, true))
         assertTrue(gate.update(pad, PadButton.L2, HAT, true, 100, true))
@@ -107,7 +107,7 @@ class GamepadPressGateTest {
     }
 
     @Test fun mappedAndUnmappedKeySequencesKeepTheInitialInterceptionDecision() {
-        val gate = GamepadPressGate()
+        val gate = GamepadPressGate<PadButton>()
         val pad = "keyboard"
         val button = PadButton.KEY_VOLUME_UP
         assertTrue(gate.interceptKey(pad, button, down = true, fresh = true) { true })

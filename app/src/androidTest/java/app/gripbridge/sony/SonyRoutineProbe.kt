@@ -1,5 +1,6 @@
 package app.gripbridge.sony
 
+import app.gripbridge.interop.RoutineStepPolicy
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -14,13 +15,24 @@ import app.gripbridge.MainActivity
 import app.gripbridge.NativeChecks
 import app.gripbridge.core.BridgeStartup
 import app.gripbridge.core.CasioCnctAction
-import app.gripbridge.core.MacroStepPolicy
+import app.gripbridge.core.MappingAction
 import app.gripbridge.core.PadAction
 import app.gripbridge.core.PadButton
 import app.gripbridge.core.PhoneControl
+import app.gripbridge.core.RoutineCondition
 import app.gripbridge.core.RoutineRef
 import app.gripbridge.core.RoutineStepKind
+import app.gripbridge.core.SonyKey
 import app.gripbridge.core.TakeMacroSettings
+import app.gripbridge.insta360.Insta360Camera
+import app.gripbridge.interop.Action
+import app.gripbridge.interop.ActionStatus
+import app.gripbridge.interop.CameraOperation
+import app.gripbridge.interop.DeviceId
+import app.gripbridge.interop.RoutineStep
+import app.gripbridge.interop.WifiCameraBookmarks
+import app.gripbridge.interop.WifiCameraKind
+import app.gripbridge.linkX4Fixture
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -143,7 +155,7 @@ class SonyRoutineProbe {
             runner.runOnMainSync {
                 check(bridge.saveTakeMacroSettings(routine, settings.copy(
                     phoneControl = PhoneControl.FLASHLIGHT_OFF,
-                    phoneControlPolicy = MacroStepPolicy(2, continueOnFailure = true),
+                    phoneControlPolicy = RoutineStepPolicy(2, continueOnFailure = true),
                     order = listOf(RoutineStepKind.PHONE_CONTROL) + settings.order.filterNot { it == RoutineStepKind.PHONE_CONTROL },
                 )))
             }
@@ -196,6 +208,53 @@ class SonyRoutineProbe {
             }
             waitFor { bridge.takeMacroFeedback.contains("Missed · Sony camera connection changed") }
             check(methods.poll(300, TimeUnit.MILLISECONDS) == null)
+            verifyAssignedCameraReadiness(app, bridge, cameraKey, methods)
+
+            var registered: DeviceId? = null
+            runner.runOnMainSync {
+                check(bridge.setGamepadAction(PadButton.PHONE_1, PadAction.TAKE_PHOTO, cameraAddress = cameraKey))
+                check(bridge.setGamepadAction(PadButton.SOUTH, PadAction.TAKE_PHOTO, cameraAddress = cameraKey))
+                check(bridge.setCasioCnctAction(CasioCnctAction.CAMERA_PHOTO, cameraTarget = cameraKey))
+                check(bridge.setMapping(SonyKey.MOVIE, MappingAction.CAPTURE_PHOTO, cameraKey))
+                registered = checkNotNull(bridge.registeredDevices()[WifiCameraKind.SONY.ref(cameraKey)]).id
+            }
+            fun expectMappedPhoto(press: () -> Unit) {
+                SystemClock.sleep(40)
+                runner.runOnMainSync(press)
+                check(methods.poll(4, TimeUnit.SECONDS) == "actTakePicture")
+                waitFor {
+                    val output = bridge.latestAssignment?.outputs?.singleOrNull()
+                    output != null && output.action.device == registered && output.receipt?.status == ActionStatus.ACKNOWLEDGED
+                }
+                check(methods.poll(200, TimeUnit.MILLISECONDS) == null)
+            }
+            expectMappedPhoto { bridge.pressPhoneButton(PadButton.PHONE_1) }
+            expectMappedPhoto { bridge.acceptGamepad("Controller fixture", PadButton.SOUTH, false, SystemClock.uptimeMillis()) }
+            expectMappedPhoto { watchGesture.invoke(bridge, WatchButton.LOWER_LEFT, SystemClock.elapsedRealtimeNanos()) }
+            val grip = BridgeService::class.java.getDeclaredMethod("acceptRemotePacket", ByteArray::class.java, Long::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+            expectMappedPhoto {
+                grip.invoke(bridge, byteArrayOf(1, 0x0F), SystemClock.elapsedRealtimeNanos())
+                grip.invoke(bridge, byteArrayOf(1, 0x0E), SystemClock.elapsedRealtimeNanos())
+            }
+
+            runner.runOnMainSync {
+                bridge.pressPhoneButton(PadButton.PHONE_1)
+                check(bridge.sonyWifi.busy)
+                bridge.sonyWifi.close()
+                check(bridge.latestAssignment?.outputs?.singleOrNull()?.receipt?.status == ActionStatus.UNCONFIRMED)
+                bridge.sonyWifi.setFixtureField("client", cameraClient)
+                bridge.sonyWifi.setFixtureField("cameraKey", SONY_CAMERA_PREFIX + "DIRECT-other-fixture")
+                bridge.sonyWifi.setFixtureField("methods", SonyCapture.entries.map(SonyCapture::method).toSet())
+                bridge.sonyWifi.setFixtureField("controlsReadyAtNanos", SystemClock.elapsedRealtimeNanos())
+            }
+            methods.poll(300, TimeUnit.MILLISECONDS)
+            runner.runOnMainSync {
+                bridge.pressPhoneButton(PadButton.PHONE_1)
+                val output = checkNotNull(bridge.latestAssignment).outputs.single()
+                check(output.action.device == registered && output.receipt?.status == ActionStatus.FAILED)
+            }
+            check(methods.poll(300, TimeUnit.MILLISECONDS) == null)
         } finally {
             runner.runOnMainSync {
                 if (bound.count == 0L) {
@@ -205,6 +264,98 @@ class SonyRoutineProbe {
                 app.unbindService(connection)
                 activity.finish()
             }
+        }
+    }
+
+    private fun verifyAssignedCameraReadiness(
+        app: Context, bridge: BridgeService, sonyKey: String, sonyRequests: LinkedBlockingQueue<String>,
+    ) {
+        val runner = NativeChecks.instance
+        val x4Key = Insta360Camera.PREFIX + "5241161c8eb1593cb45e55853a3ac7a412cb9d6b2173361320ea91bd9440a200"
+        val x4Requests = LinkedBlockingQueue<String>()
+        val x4Client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val path = request.url.encodedPath.removePrefix("/osc/")
+            val response = when (path) {
+                "info" -> """{"model":"Insta360 X4","serialNumber":"fixture-x4"}"""
+                "state" -> """{"state":{"_cardState":"pass"}}"""
+                "commands/execute" -> {
+                    val payload = Buffer().apply { checkNotNull(request.body).writeTo(this) }.readUtf8()
+                    when (val command = JSONObject(payload).getString("name")) {
+                        "camera.getOptions" -> """{"results":{"options":{"captureMode":"image"}}}"""
+                        "camera.takePicture" -> {
+                            x4Requests.add(command)
+                            """{"name":"camera.takePicture","state":"done"}"""
+                        }
+                        else -> error("Unexpected X4 request $command")
+                    }
+                }
+                else -> error("Unexpected X4 path $path")
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(response.toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val routine = RoutineRef(UUID.randomUUID().toString())
+        val bookmarks = WifiCameraBookmarks(app.getSharedPreferences("wifi_camera_bookmarks_v1", Context.MODE_PRIVATE))
+        val sonyRef = WifiCameraKind.SONY.ref(sonyKey)
+        val x4Ref = WifiCameraKind.INSTA360.ref(x4Key)
+        runner.runOnMainSync {
+            check(!bridge.dji.hasOpenGatt)
+            check(bridge.setShareRoutinesAcrossRemotes(true))
+            bookmarks.remember(WifiCameraKind.INSTA360, x4Key, "X4 fixture", setOf(CameraOperation.PHOTO))
+            linkX4Fixture(bridge.insta360, x4Client, x4Key)
+            val devices = bridge.registeredDevices()
+            val steps = listOf(sonyRef, x4Ref).map { ref ->
+                RoutineStep.DeviceAction(Action(checkNotNull(devices[ref]).id, CameraOperation.PHOTO.action), RoutineStepPolicy(5))
+            }
+            check(bridge.saveTakeMacroSettings(routine, TakeMacroSettings(
+                name = "Two-camera readiness", cameraEnabled = false, condition = RoutineCondition.CAMERA_READY,
+            ).withSteps(steps)))
+            bridge.runTakeMacroFromUi(routine)
+            check(bridge.remoteFeedback.isBlank()) { bridge.remoteFeedback }
+        }
+        fun expectBothPhotos() {
+            check(sonyRequests.poll(4, TimeUnit.SECONDS) == "actTakePicture")
+            check(x4Requests.poll(4, TimeUnit.SECONDS) == "camera.takePicture")
+            waitFor { bridge.latestAssignment?.outputs?.singleOrNull()?.receipt?.status == ActionStatus.ACKNOWLEDGED }
+            check(sonyRequests.isEmpty() && x4Requests.isEmpty())
+        }
+        expectBothPhotos()
+
+        runner.runOnMainSync {
+            bridge.insta360.disconnect()
+            bridge.runTakeMacroFromUi(routine)
+            check(bridge.remoteFeedback == "Connect X4 fixture in Devices to run this routine.")
+        }
+        check(sonyRequests.poll(250, TimeUnit.MILLISECONDS) == null && x4Requests.isEmpty())
+
+        runner.runOnMainSync {
+            linkX4Fixture(bridge.insta360, x4Client, x4Key)
+            bridge.runTakeMacroFromUi(routine, delayMs = 600, description = "Both cameras ready")
+            check(bridge.routineArmed) { bridge.remoteFeedback }
+        }
+        expectBothPhotos()
+
+        runner.runOnMainSync {
+            bridge.runTakeMacroFromUi(routine, delayMs = 2_000, description = "X4 disconnect")
+            check(bridge.routineArmed)
+            bridge.insta360.disconnect()
+            check(!bridge.routineArmed)
+            check(bridge.takeMacroFeedback.contains("Missed · X4 fixture connection changed"))
+        }
+        check(sonyRequests.poll(250, TimeUnit.MILLISECONDS) == null && x4Requests.isEmpty())
+
+        runner.runOnMainSync {
+            linkX4Fixture(bridge.insta360, x4Client, x4Key)
+            bridge.runTakeMacroFromUi(routine, delayMs = 600, description = "X4 reconnect")
+            check(bridge.routineArmed)
+            linkX4Fixture(bridge.insta360, x4Client, x4Key)
+        }
+        waitFor { bridge.takeMacroFeedback.contains("Missed · X4 fixture connection changed") }
+        check(sonyRequests.poll(250, TimeUnit.MILLISECONDS) == null && x4Requests.isEmpty())
+        runner.runOnMainSync {
+            bridge.insta360.disconnect()
+            check(bridge.deleteRoutine(routine))
         }
     }
 

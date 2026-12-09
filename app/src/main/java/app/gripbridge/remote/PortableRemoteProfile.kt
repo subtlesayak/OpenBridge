@@ -26,6 +26,7 @@ import app.gripbridge.core.RoutineOrder
 import app.gripbridge.core.RoutineStepKind
 import app.gripbridge.core.RoutineMicPreset
 import app.gripbridge.core.PhoneControl
+import app.gripbridge.core.PhoneShortcut
 import app.gripbridge.core.RoutineRef
 import app.gripbridge.core.assignableRemoteKeys
 import app.gripbridge.core.cameraMapping
@@ -34,7 +35,10 @@ import app.gripbridge.core.sonyRoutineKey
 import app.gripbridge.core.bankRoutineButtons
 import app.gripbridge.core.bankRoutineKey
 import app.gripbridge.core.rideMarkerKeys
+import app.gripbridge.interop.DeviceDirectory
 import app.gripbridge.interop.RoutinePlan
+import app.gripbridge.interop.PortableDeviceAssignments
+import app.gripbridge.interop.Profile
 import java.io.InputStream
 import java.io.StringWriter
 import java.util.Properties
@@ -43,6 +47,7 @@ internal object PortableRemoteProfile {
     data class Document(val name: String, val settings: Map<String, Any>)
 
     private const val MAX_BYTES = 32 * 1024
+    private const val MAX_DEVICE_PROFILE_BYTES = 256 * 1024
     private const val VERSION = "opengrip-profile-1"
     private const val PINNED_CAMERA_VERSION = "opengrip-profile-2"
     private const val ROUTINE_CAMERA_VERSION = "opengrip-profile-3"
@@ -65,7 +70,14 @@ internal object PortableRemoteProfile {
     private const val CASIO_HOLD_VERSION = "opengrip-profile-20"
     private const val LOCAL_CASIO_DESTINATION_VERSION = "opengrip-profile-21"
     private const val DEVICE_ROUTINE_VERSION = "opengrip-profile-22"
+    private const val DEVICE_ASSIGNMENT_VERSION = "opengrip-profile-23"
+    private const val PHONE_SHORTCUT_VERSION = "opengrip-profile-24"
+    private const val ROUTINE_DESCRIPTION_VERSION = "opengrip-profile-25"
     const val DESKTOP_REASSIGN = "desktop_target_needs_assignment"
+
+    private val legacyPhoneControls = setOf(PhoneControl.FLASHLIGHT_ON, PhoneControl.FLASHLIGHT_OFF,
+        PhoneControl.DND_ON, PhoneControl.DND_OFF, PhoneControl.OPEN_APP).mapTo(mutableSetOf(), PhoneControl::name)
+
     private val fields = buildMap<String, (String) -> Any?> {
         fun choices(key: String, options: List<Enum<*>>) {
             val allowed = options.map { it.name }.toSet()
@@ -78,6 +90,9 @@ internal object PortableRemoteProfile {
         }
 
         choices("remote_profile", RemoteProfile.entries)
+        put(PortableDeviceAssignments.FIELD) { value ->
+            PortableDeviceAssignments.decode(value).takeIf { it.isNotEmpty() }?.let(PortableDeviceAssignments::encode)
+        }
         choices("shutter_access", ShutterAccess.entries)
         flag(DESKTOP_REASSIGN)
         choices("sony_ride_marker", rideMarkerKeys)
@@ -137,7 +152,8 @@ internal object PortableRemoteProfile {
             val prefix = "take_${take.name}"
             choices("${prefix}_phone_action", MediaMappingAction.entries)
             choices("${prefix}_phone_control", PhoneControl.entries)
-            put("${prefix}_shortcut_app") { null }
+            put("${prefix}_${PhoneShortcut.APP_SETTING}") { null }
+            put("${prefix}_${PhoneShortcut.VALUE_SETTING}") { null } // Export only timer and alarm values below.
             number("${prefix}_phone_control_timeout", 1..30)
             flag("${prefix}_phone_control_continue")
             put("${prefix}_phone_player") { PHONE_PLAYER_REASSIGN }
@@ -179,12 +195,18 @@ internal object PortableRemoteProfile {
             routineFields.keys.map { suffix -> "take_${id}_$suffix" }
         }
 
-    fun validName(name: String): Boolean = name.length in 1..40 && name.none(Char::isISOControl)
+    fun validName(name: String): Boolean = Profile.acceptsName(name)
 
-    fun encode(name: String, settings: Map<String, *>): ByteArray {
-        val valuesToExport = settings.mapValues { it.value.toString() }.toMutableMap()
+    fun encode(name: String, settings: Map<String, *>, devices: DeviceDirectory? = null): ByteArray {
+        val valuesToExport = settings.mapValues { (key, value) ->
+            val text = value.toString()
+            if (devices != null && key.endsWith("_${RoutinePlan.FIELD}")) {
+                RoutinePlan.portable(text, RoutineStepKind.slots, devices) ?: text
+            } else text
+        }.toMutableMap()
         if (!(settings["desktop_target"] as? String).isNullOrBlank()) valuesToExport[DESKTOP_REASSIGN] = "true"
         val portable = sanitize(valuesToExport)
+        val hasRoutineDescriptions = hasRoutineDescriptions(portable)
         val hasPin = CasioShortAction.CAMERA_TARGET_KEY in portable || PadButton.entries.any { it.cameraTargetKey in portable }
         val hasGripPin = assignableRemoteKeys.any { it.cameraTargetKey in portable }
         val hasBankPin = RockerMode.entries.any { it.cameraTargetKey in portable }
@@ -195,6 +217,10 @@ internal object PortableRemoteProfile {
         }
         val values = Properties().apply {
             setProperty("format", when {
+                hasRoutineDescriptions -> ROUTINE_DESCRIPTION_VERSION
+                portable.any { (key, value) -> key.startsWith("take_") && key.endsWith("_phone_control") &&
+                    value.toString() !in legacyPhoneControls } -> PHONE_SHORTCUT_VERSION
+                PortableDeviceAssignments.FIELD in portable -> DEVICE_ASSIGNMENT_VERSION
                 portable.keys.any { it.endsWith("_${RoutinePlan.FIELD}") } -> DEVICE_ROUTINE_VERSION
                 CasioHoldSlot.entries.any { slot ->
                     val command = CasioCnctAction.fromPreference(portable[slot.actionKey] as? String).command
@@ -231,30 +257,42 @@ internal object PortableRemoteProfile {
                 setProperty(key, value.toString())
             }
         }
+        val maximum = if (hasRoutineDescriptions || PortableDeviceAssignments.FIELD in portable) MAX_DEVICE_PROFILE_BYTES else MAX_BYTES
         return StringWriter().apply { values.store(this, "OpenBridge remote profile") }
             .toString().toByteArray(Charsets.UTF_8)
+            .also { require(it.size <= maximum) { "The profile is too large to export." } }
     }
 
     fun decode(input: InputStream): Document {
-        val bytes = ByteArray(MAX_BYTES + 1)
+        val bytes = ByteArray(MAX_DEVICE_PROFILE_BYTES + 1)
         var size = 0
         while (size < bytes.size) {
             val count = input.read(bytes, size, bytes.size - size)
             if (count < 0) break
             size += count
         }
-        require(size <= MAX_BYTES)
+        require(size <= MAX_DEVICE_PROFILE_BYTES)
         val values = Properties().apply { load(bytes.inputStream(0, size).reader(Charsets.UTF_8)) }
-        require(values.getProperty("format") in
+        val format = values.getProperty("format")
+        require(format in
             setOf(VERSION, PINNED_CAMERA_VERSION, ROUTINE_CAMERA_VERSION, ROUTINE_DESKTOP_VERSION,
                 GRIP_CAMERA_VERSION, BANK_CAMERA_VERSION, CNCT_CAMERA_VERSION, CONTROLLER_PLAYER_VERSION,
                 ROUTINE_PLAYER_VERSION, GADGETBRIDGE_ROUTINE_VERSION, ROUTINE_PHOTO_VERSION, ROUTINE_OBS_VERSION,
                 DESKTOP_REASSIGN_VERSION, MIC_REASSIGN_VERSION, SHARED_ACTION_VERSION, CAMERA_MODE_VERSION, X4_PRESET_VERSION,
                 PHONE_BUTTON_VERSION, ROUTINE_SHARING_VERSION, CASIO_HOLD_VERSION, LOCAL_CASIO_DESTINATION_VERSION,
-                DEVICE_ROUTINE_VERSION))
+                DEVICE_ROUTINE_VERSION, DEVICE_ASSIGNMENT_VERSION, PHONE_SHORTCUT_VERSION, ROUTINE_DESCRIPTION_VERSION))
+        val supportsDeviceProfiles = format in setOf(DEVICE_ASSIGNMENT_VERSION, PHONE_SHORTCUT_VERSION, ROUTINE_DESCRIPTION_VERSION)
+        require(supportsDeviceProfiles || size <= MAX_BYTES)
+        require(supportsDeviceProfiles || PortableDeviceAssignments.FIELD !in values)
         val name = values.getProperty("name")?.trim()
         require(name != null && validName(name))
-        return Document(name, sanitize(values.stringPropertyNames().associateWith(values::getProperty)))
+        val settings = sanitize(values.stringPropertyNames().associateWith(values::getProperty))
+        require(format == ROUTINE_DESCRIPTION_VERSION || !hasRoutineDescriptions(settings))
+        return Document(name, settings)
+    }
+
+    private fun hasRoutineDescriptions(settings: Map<String, Any>): Boolean = settings.any { (key, value) ->
+        key.endsWith("_${RoutinePlan.FIELD}") && RoutinePlan.hasDescriptions(value as? String)
     }
 
     private fun sanitize(settings: Map<String, String>): Map<String, Any> = buildMap {
@@ -273,6 +311,13 @@ internal object PortableRemoteProfile {
             settings[key]?.let(parse)?.let { put(key, it) }
         }
         for (id in ids) {
+            val shortcut = when (get("take_${id}_phone_control")) {
+                PhoneControl.START_TIMER.name -> PhoneShortcut.TIMER
+                PhoneControl.SET_ALARM.name -> PhoneShortcut.ALARM
+                else -> null
+            }
+            val shortcutKey = "take_${id}_${PhoneShortcut.VALUE_SETTING}"
+            settings[shortcutKey]?.let { shortcut?.normalize(it) }?.let { put(shortcutKey, it) }
             val micAssignment = "take_${id}_mic_needs_assignment"
             if (get("take_${id}_mic_preset") in setOf(RoutineMicPreset.CLIPPING_ON.name, RoutineMicPreset.CLIPPING_OFF.name))
                 put(micAssignment, true)

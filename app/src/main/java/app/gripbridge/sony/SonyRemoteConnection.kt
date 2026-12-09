@@ -26,7 +26,7 @@ internal class SonyRemoteConnection(
     private val changed: () -> Unit,
 ) : AutoCloseable {
     private data class Selection(val key: String, val name: String)
-    private data class CaptureRequest(val call: Call, val gamepad: Boolean, val owner: Any?)
+    private data class CaptureRequest(val call: Call, val gamepad: Boolean, val owner: Any, val finish: (TargetDelivery) -> Unit)
 
     private val main = Handler(Looper.getMainLooper())
     private var observer: ConnectivityManager.NetworkCallback? = null
@@ -47,6 +47,8 @@ internal class SonyRemoteConnection(
     var controlsReadyAtNanos = 0L
         private set
     val active get() = observer != null
+    val connectionToken: Any? get() = observer
+    val requestPending get() = query != null || busy
     val requestedCameraKey get() = selection?.key
     val busy get() = command != null
     val canRefresh get() = client != null && query == null && !busy
@@ -159,21 +161,13 @@ internal class SonyRemoteConnection(
         changed()
     }
 
-    fun capture(key: String, action: SonyCapture, gamepad: Boolean, completed: (TargetDelivery) -> Unit) =
-        capture(key, action, gamepad, owner = null, timeoutMs = 8_000L, completed = completed)
-
     fun captureOwned(key: String, action: SonyCapture, gamepad: Boolean, owner: Any, deadlineMs: Long,
                      completed: (TargetDelivery) -> Unit) {
         val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
-        if (remainingMs <= 0) completed(TargetDelivery.failed("The Sony camera action expired before sending."))
-        else capture(key, action, gamepad, owner,
-            timeoutMs = remainingMs.coerceAtMost(8_000L), completed = completed)
-    }
-
-    private fun capture(
-        key: String, action: SonyCapture, gamepad: Boolean, owner: Any?, timeoutMs: Long,
-        completed: (TargetDelivery) -> Unit,
-    ) {
+        if (remainingMs <= 0) {
+            completed(TargetDelivery.failed("The Sony camera action expired before sending."))
+            return
+        }
         val boundClient = client
         if (cameraKey != key || boundClient == null || !supports(action)) {
             completed(TargetDelivery.failed("Connect the assigned Sony camera and check its available controls."))
@@ -185,13 +179,13 @@ internal class SonyRemoteConnection(
         }
         val request = enqueue(boundClient, SonyRemoteApi.capture(action),
             TargetDelivery(TargetDelivery.State.UNKNOWN, "Sony connection ended or timed out."), SonyRemoteApi::delivery,
-            timeoutMs,
+            timeoutMs = remainingMs.coerceAtMost(8_000L),
         ) { call, delivery ->
             if (command?.call !== call) return@enqueue
             command = null
             completed(delivery)
         }
-        command = CaptureRequest(request, gamepad, owner)
+        command = CaptureRequest(request, gamepad, owner, completed)
     }
 
     private fun <T> enqueue(
@@ -215,8 +209,9 @@ internal class SonyRemoteConnection(
     fun cancelCapture(gamepadOnly: Boolean = false, owner: Any? = null) {
         val current = command ?: return
         if (gamepadOnly && !current.gamepad || owner != null && current.owner !== owner) return
-        current.call.cancel()
         command = null
+        current.call.cancel()
+        current.finish(TargetDelivery(TargetDelivery.State.UNKNOWN, "Sony camera command ended before acknowledgment."))
     }
 
     fun setPanelMessage(message: String) { if (!active) setStatus(message) }
@@ -228,8 +223,23 @@ internal class SonyRemoteConnection(
         setStatus(message)
     }
 
+    fun releaseNetwork(): Boolean {
+        val previous = observer ?: return true
+        try {
+            manager.unregisterNetworkCallback(previous)
+        } catch (_: RuntimeException) {
+            return false
+        }
+        clearConnection()
+        return true
+    }
+
     override fun close() {
-        val previous = observer
+        if (observer == null || !releaseNetwork()) clearConnection()
+    }
+
+    private fun clearConnection() {
+        val wasActive = observer != null
         observer = null
         selection = null
         cameraKey = null
@@ -242,10 +252,7 @@ internal class SonyRemoteConnection(
         cancelCapture()
         client?.connectionPool?.evictAll()
         client = null
-        if (previous != null) {
-            runCatching { manager.unregisterNetworkCallback(previous) }
-            changed()
-        }
+        if (wasActive) changed()
         setStatus("Sony camera Wi-Fi disconnected.")
     }
 }

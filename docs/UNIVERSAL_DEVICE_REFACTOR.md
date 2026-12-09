@@ -120,3 +120,11 @@ Code133 passed 986 unit tests, minified release assembly and release lint. Two G
 - Home Assistant separates device identity from individual capabilities and uses discovered unique IDs to avoid duplicate setup. These are reference patterns for OpenBridge's registry and discovery. [Device registry](https://contributors.home-assistant.io/core/integrations/device-registry/) · [Discovery](https://contributors.home-assistant.io/core/integrations/discovery/)
 
 The new assignment logic uses OpenBridge's existing device code and original compatibility glue. No reference implementation code or assets were imported.
+
+## Device controls and bridge core
+
+The `:bridge-core` module holds device identities, capabilities, normalized input, assignments, and routine execution. Android adapters register their controls and actions and report results through the shared dispatcher. The assignment editor uses the same registered capabilities for all inputs.
+
+Android digital controls can report single, double, triple, and long presses. A key with a single mapping responds on press. Multiple taps use Android’s timing window, and a hold is classified after release. The sequence keeps its first press time and is discarded if focus, the device connection, or routing changes. Controls reported through axes use one activation. Saved devices retain their last reported controls while disconnected.
+
+The Android 12 USB fixture exercised separate press types, reconnected a previously saved keyboard, and verified a profile change cancels a pending tap. Test controls identified a double press with mapped actions paused. The assignment editor returned to the same control list after editing and kept keyboard groups expanded after testing.

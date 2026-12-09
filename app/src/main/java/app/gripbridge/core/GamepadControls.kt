@@ -122,7 +122,7 @@ internal enum class PadAction(
 internal const val PHONE_PLAYER_REASSIGN = "reassign"
 
 /** Merges the Android key and hat representations and fences held input at a cutover. */
-internal class GamepadPressGate {
+internal class GamepadPressGate<Button> {
     enum class Channel { KEY, HAT }
     private data class Press(
         val held: MutableSet<Channel> = mutableSetOf(),
@@ -131,7 +131,7 @@ internal class GamepadPressGate {
         var lastSource: Channel? = null,
         var lastPress: Long = 0,
     )
-    private val presses = mutableMapOf<Pair<String, PadButton>, Press>()
+    private val presses = mutableMapOf<Pair<String, Button>, Press>()
 
     fun loseWindowFocus() {
         // A key-up may go to another window. Android supplies a new downTime for a new press,
@@ -142,7 +142,7 @@ internal class GamepadPressGate {
         }
     }
 
-    fun interceptKey(device: String, button: PadButton, down: Boolean, fresh: Boolean, intercept: () -> Boolean): Boolean {
+    fun interceptKey(device: String, button: Button, down: Boolean, fresh: Boolean, intercept: () -> Boolean): Boolean {
         val press = presses.getOrPut(device to button, ::Press)
         if (down && fresh && press.interceptKey == null) press.interceptKey = intercept()
         val consumed = press.interceptKey == true
@@ -159,7 +159,7 @@ internal class GamepadPressGate {
         }
     }
 
-    fun update(device: String, button: PadButton, source: Channel, down: Boolean, time: Long, fresh: Boolean): Boolean {
+    fun update(device: String, button: Button, source: Channel, down: Boolean, time: Long, fresh: Boolean): Boolean {
         val press = presses.getOrPut(device to button, ::Press)
         if (!down) {
             press.held.remove(source)

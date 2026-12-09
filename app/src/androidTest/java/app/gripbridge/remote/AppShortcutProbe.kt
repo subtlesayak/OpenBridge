@@ -11,15 +11,23 @@ import android.content.ServiceConnection
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
+import android.provider.AlarmClock
 import app.gripbridge.BridgeService
 import app.gripbridge.MainActivity
 import app.gripbridge.NativeChecks
+import app.gripbridge.core.CasioCnctAction
+import app.gripbridge.core.PadAction
+import app.gripbridge.core.PadButton
 import app.gripbridge.core.PhoneControl
 import app.gripbridge.core.RoutineRef
 import app.gripbridge.core.TakeMacroSettings
+import app.gripbridge.interop.ActionStatus
+import app.gripbridge.interop.AndroidPhoneDevice
+import app.gripbridge.interop.RoutineAssignmentRouting
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import org.avmedia.gshockapi.io.IO.WatchButton
 import org.junit.Test
 
 /** Opt-in on the disposable emulator, with swipe lock enabled. */
@@ -47,7 +55,7 @@ class AppShortcutProbe {
             check(bound.await(10, TimeUnit.SECONDS))
             val routine = RoutineRef(UUID.randomUUID().toString())
             val settings = TakeMacroSettings(name = "Open Settings fixture", cameraEnabled = false,
-                phoneControl = PhoneControl.OPEN_APP, shortcutApp = "com.android.settings")
+                phoneControl = PhoneControl.OPEN_APP, phoneShortcutValue = "com.android.settings")
             runner.runOnMainSync {
                 check(bridge.createNamedRemoteProfile("Shortcut fixture ${routine.id.take(8)}") == null)
                 check(bridge.saveTakeMacroSettings(routine, settings))
@@ -71,6 +79,44 @@ class AppShortcutProbe {
             runner.runOnMainSync { check(bridge.saveTakeMacroSettings(routine, settings.copy(name = "Updated shortcut"))) }
             await { currentNotice() == null }
             check(runCatching { beforeEdit.send() }.exceptionOrNull() is PendingIntent.CanceledException)
+
+            val casio = BridgeService::class.java.getDeclaredMethod("acceptCasioGesture",
+                WatchButton::class.java, Long::class.javaPrimitiveType).apply { isAccessible = true }
+            runner.runOnMainSync {
+                check(bridge.setCasioCnctAction(CasioCnctAction.OPEN_APP, "com.android.settings"))
+                casio.invoke(bridge, WatchButton.LOWER_LEFT, SystemClock.elapsedRealtimeNanos())
+                val output = checkNotNull(bridge.latestAssignment).outputs.single()
+                check(output.action.id == AndroidPhoneDevice.actionId(PhoneControl.OPEN_APP))
+                check(output.receipt?.status == ActionStatus.SENT)
+            }
+            await { currentNotice() != null }
+            val watchShortcut = checkNotNull(currentNotice()?.notification?.contentIntent)
+            runner.runOnMainSync { check(bridge.setCasioCnctAction(CasioCnctAction.WATCH_READY)) }
+            await { currentNotice() == null }
+            check(runCatching { watchShortcut.send() }.exceptionOrNull() is PendingIntent.CanceledException)
+
+            if (Intent(AlarmClock.ACTION_SET_TIMER).resolveActivity(app.packageManager) != null) {
+                val timer = RoutineRef(UUID.randomUUID().toString())
+                runner.runOnMainSync {
+                    val timerSettings = TakeMacroSettings(name = "Timer shortcut fixture", cameraEnabled = false,
+                        phoneControl = PhoneControl.START_TIMER, phoneShortcutValue = "30")
+                    check(bridge.saveTakeMacroSettings(timer, timerSettings))
+                    check(bridge.takeMacroSettings(timer).phoneShortcutValue == "30")
+                    check(bridge.setGamepadAction(PadButton.PHONE_2, PadAction.RUN_ROUTINE, timer))
+                }
+                SystemClock.sleep(40)
+                runner.runOnMainSync { bridge.pressPhoneButton(PadButton.PHONE_2) }
+                await { currentNotice() != null }
+                val notice = checkNotNull(currentNotice()).notification
+                check(notice.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() == "Tap to run the phone shortcut.")
+                runner.runOnMainSync {
+                    val output = checkNotNull(bridge.latestAssignment).outputs.single()
+                    check(output.action.id == RoutineAssignmentRouting.actionId(timer.id))
+                    check(output.receipt?.status == ActionStatus.SENT)
+                    check(bridge.deleteRoutine(timer))
+                }
+                await { currentNotice() == null }
+            }
 
             val beforeSwitch = postShortcut()
             runner.runOnMainSync { bridge.selectNamedRemoteProfile(bridge.savedRemoteProfiles.first()) }

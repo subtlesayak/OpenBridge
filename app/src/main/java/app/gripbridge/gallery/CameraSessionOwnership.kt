@@ -15,13 +15,12 @@ class CameraSessionOwnership {
     private var current: Lease? = null
     val bridgeActionsAllowed get() = owner == Owner.BRIDGE
     internal fun companionHandoffBlock(
-        cameraLinked: Boolean, evidence: Evidence, waking: Boolean, routineExecuting: Boolean, sonyWifiActive: Boolean,
+        cameraLinked: Boolean, evidence: Evidence, waking: Boolean, requestPending: Boolean,
     ): String? = when {
         !bridgeActionsAllowed -> "Close the current camera test or Gallery session first."
-        sonyWifiActive -> "In Devices → Outputs, select Disconnect Sony camera before opening Cameraderie."
         waking -> "Wait for the camera wake attempt to finish."
+        requestPending || (cameraLinked && evidence.commandPending) -> "Wait for the current camera command or routine to finish."
         !cameraLinked -> null
-        evidence.commandPending || routineExecuting -> "Wait for the current camera command or routine to finish."
         !evidence.awake -> "Wait for fresh authorized camera status before releasing the connection."
         evidence.cameraState == 3 -> "Stop recording on the camera before handing it to Cameraderie."
         !evidence.idle -> "Wait for the camera to report that it is idle."

@@ -9,64 +9,92 @@ import app.gripbridge.core.RemoteProfile
 import app.gripbridge.core.RoutineOrder
 import app.gripbridge.core.TakeMacro
 import app.gripbridge.core.assignableRemoteKeys
+import app.gripbridge.interop.Action
 import app.gripbridge.interop.ControllerAssignmentSlot
 import app.gripbridge.interop.DeviceAssignments
-import java.util.UUID
+import app.gripbridge.interop.DeviceDirectory
+import app.gripbridge.interop.DeviceId
+import app.gripbridge.interop.PortableDeviceAssignments
+import app.gripbridge.interop.Profile
+import app.gripbridge.interop.ProfileCatalog
+import app.gripbridge.interop.Trigger
 
 internal class NamedRemoteProfiles(
-    private val registry: SharedPreferences,
+    registry: SharedPreferences,
     private val defaults: SharedPreferences,
     private val openSettings: (String) -> SharedPreferences,
 ) {
-    data class Profile(val id: String, val name: String)
     enum class Template(val title: String, val description: String) {
         MOTOVLOG("MotoVlog", "Camera recording and ride highlights"),
         MEDIA("Media", "Phone playback and volume"),
         STUDIO("Studio", "Camera and OBS take routines"),
     }
 
-    private val defaultProfile get() = Profile("", registry.getString(DEFAULT_NAME, "Default") ?: "Default")
-    val profiles: List<Profile>
-        get() = listOf(defaultProfile) + registry.all.mapNotNull { (key, value) ->
-            if (key.startsWith(NAME_PREFIX) && value is String) Profile(key.removePrefix(NAME_PREFIX), value)
-            else null
-        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+    private val catalog = ProfileCatalog(ProfileCatalogPreferences(registry))
+    val profiles get() = catalog.profiles
+    val active get() = catalog.active
+    val next get() = catalog.next
 
-    var active: Profile = profiles.firstOrNull { it.id == registry.getString(ACTIVE, "") } ?: defaultProfile
-        private set
-
-    val next: Profile?
-        get() {
-            val choices = profiles
-            if (choices.size < 2) return null
-            return choices[(choices.indexOfFirst { it.id == active.id } + 1) % choices.size]
-        }
-
-    private var currentSettings = settingsFor(active)
+    private var currentSettings = settingsFor(active.id)
     val settings get() = currentSettings
 
     fun computerSelections(): Map<String, String> = buildMap {
         for (profile in profiles.filterNot { it == active } + active) {
-            val settings = settingsFor(profile)
+            val settings = settingsFor(profile.id)
             val address = settings.getString("desktop_target", null) ?: continue
             val name = settings.getString("desktop_target_name", null) ?: "Saved computer"
             put(address, name)
         }
     }
 
-    private fun settingsFor(profile: Profile) = if (profile.id.isEmpty()) defaults else openSettings(profile.id)
+    fun settingsFor(id: String) = if (id.isEmpty()) defaults else openSettings(id)
 
-    fun nameError(name: String, exceptId: String? = null): String? = when {
-        !PortableRemoteProfile.validName(name) -> "Enter a name of 1 to 40 characters."
-        profiles.any { it.id != exceptId && it.name.equals(name, ignoreCase = true) } -> "A profile already uses this name."
-        else -> null
+    fun nameError(name: String, exceptId: String? = null) = catalog.nameError(name, exceptId)
+
+    fun assignment(trigger: Trigger): List<Action> {
+        val current = settings
+        val key = DeviceAssignments.storedKey(trigger, current::contains)
+        val value = try { current.getString(key, null) } catch (_: ClassCastException) { null }
+        return DeviceAssignments.decode(value)
+    }
+
+    fun storedAssignments() = DeviceAssignments.stored(settings.all)
+
+    fun countAssignmentsUsing(device: DeviceId): Int = profiles.sumOf { profile ->
+        DeviceAssignments.stored(settingsFor(profile.id).all).count { (_, assignment) ->
+            assignment.trigger.device == device || assignment.actions.any { it.device == device }
+        }
+    }
+
+    private var pendingValue: String? = null
+    private var pendingAssignments = emptyList<PortableDeviceAssignments.Binding>()
+    val importedAssignments: List<PortableDeviceAssignments.Binding>
+        get() {
+            val value = settings.getString(PortableDeviceAssignments.FIELD, null)
+            if (value != pendingValue) {
+                pendingAssignments = PortableDeviceAssignments.decode(value)
+                pendingValue = value
+            }
+            return pendingAssignments
+        }
+
+    fun saveAssignment(trigger: Trigger, actions: List<Action>, pending: List<PortableDeviceAssignments.Binding>?) {
+        settings.edit().remove(DeviceAssignments.legacyKey(trigger))
+            .putString(DeviceAssignments.key(trigger), actions.takeIf { it.isNotEmpty() }?.let(DeviceAssignments::encode))
+            .apply {
+                if (pending != null) putString(PortableDeviceAssignments.FIELD,
+                    pending.takeIf { it.isNotEmpty() }?.let(PortableDeviceAssignments::encode))
+            }.apply()
     }
 
     fun createCopy(name: String): Boolean {
         val values = settings.all
         val keys = PortableRemoteProfile.settingKeys(values) + setOf("desktop_target", "desktop_target_name") +
-            ControllerAssignmentSlot.overrides(values).flatMap { it.keys } + DeviceAssignments.localKeys(values)
-        return create(name, values.filterKeys(keys::contains))
+            ControllerAssignmentSlot.overrides(values).flatMap { it.keys }
+        val assignments = DeviceAssignments.stored(values).associate { (_, assignment) ->
+            DeviceAssignments.key(assignment.trigger) to DeviceAssignments.encode(assignment.actions)
+        }
+        return create(name, values.filterKeys(keys::contains) + assignments)
     }
 
     fun createBlank(name: String): Boolean = create(name, blankSettings)
@@ -112,78 +140,44 @@ internal class NamedRemoteProfiles(
     })
 
     private fun create(name: String, values: Map<String, *>): Boolean {
-        if (nameError(name) != null) return false
         val profile = save(name, values, makeActive = true) ?: return false
-        active = profile
-        currentSettings = settingsFor(profile)
+        currentSettings = settingsFor(profile.id)
         return true
     }
 
-    fun renameActive(name: String): Boolean {
-        if (nameError(name, active.id) != null) return false
-        if (name == active.name) return true
-        val key = if (active.id.isEmpty()) DEFAULT_NAME else NAME_PREFIX + active.id
-        val previous = registry.getString(key, null)
-        if (!registry.edit().putString(key, name).commit()) {
-            registry.edit().apply {
-                if (previous == null) remove(key) else putString(key, previous)
-            }.apply()
-            return false
-        }
-        active = active.copy(name = name)
-        return true
+    fun renameActive(name: String): Boolean = catalog.renameActive(name)
+
+    fun exportActive(devices: DeviceDirectory): ByteArray {
+        val values = settings.all
+        val pending = PortableDeviceAssignments.decode(values[PortableDeviceAssignments.FIELD] as? String)
+        val bindings = pending + PortableDeviceAssignments.capture(values, devices)
+        return PortableRemoteProfile.encode(active.name,
+            values + (PortableDeviceAssignments.FIELD to PortableDeviceAssignments.encode(bindings)), devices)
     }
 
-    fun exportActive(): ByteArray = PortableRemoteProfile.encode(active.name, settings.all)
+    fun importProfile(document: PortableRemoteProfile.Document): Profile? =
+        save(catalog.importedName(document.name), document.settings, makeActive = false)
 
-    fun importProfile(document: PortableRemoteProfile.Document): Profile? {
-        val names = profiles.map { it.name }
-        var name = document.name
-        var copyNumber = 2
-        while (names.any { it.equals(name, ignoreCase = true) }) {
-            val suffix = " (${copyNumber++})"
-            name = document.name.take(40 - suffix.length).trimEnd() + suffix
-        }
-        return save(name, document.settings, makeActive = false)
-    }
-
-    private fun save(name: String, values: Map<String, *>, makeActive: Boolean): Profile? {
-        val profile = Profile(UUID.randomUUID().toString(), name)
-        val storage = settingsFor(profile)
-        val draft = storage.edit()
-        for ((key, value) in values) {
-            when (value) {
-                is String -> draft.putString(key, value)
-                is Boolean -> draft.putBoolean(key, value)
-                is Int -> draft.putInt(key, value)
+    private fun save(name: String, values: Map<String, *>, makeActive: Boolean): Profile? =
+        catalog.create(name, makeActive, saveSettings = { id ->
+            val draft = settingsFor(id).edit()
+            for ((key, value) in values) {
+                when (value) {
+                    is String -> draft.putString(key, value)
+                    is Boolean -> draft.putBoolean(key, value)
+                    is Int -> draft.putInt(key, value)
+                }
             }
-        }
-        if (!draft.commit()) return null
-        val index = registry.edit().putString(NAME_PREFIX + profile.id, name)
-        if (makeActive) index.putString(ACTIVE, profile.id)
-        if (!index.commit()) {
-            // A failed commit can still update the in-memory SharedPreferences.
-            val cleanup = registry.edit().remove(NAME_PREFIX + profile.id)
-            if (makeActive) cleanup.putString(ACTIVE, active.id)
-            cleanup.apply()
-            storage.edit().clear().apply()
-            return null
-        }
-        return profile
-    }
+            draft.commit()
+        }, discardSettings = { id -> settingsFor(id).edit().clear().apply() })
 
     fun select(profile: Profile): Boolean {
-        if (profile !in profiles) return false
-        if (!registry.edit().putString(ACTIVE, profile.id).commit()) return false
-        active = profile
-        currentSettings = settingsFor(profile)
+        if (!catalog.select(profile.id)) return false
+        currentSettings = settingsFor(profile.id)
         return true
     }
 
     companion object {
-        private const val NAME_PREFIX = "profile_name_"
-        private const val ACTIVE = "active_profile"
-        private const val DEFAULT_NAME = "default_profile_name"
         private val blankSettings = buildMap<String, Any> {
             for (key in assignableRemoteKeys) {
                 put(key.name, MappingAction.UNASSIGNED.name)

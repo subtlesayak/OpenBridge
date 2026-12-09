@@ -22,6 +22,7 @@ import app.gripbridge.core.RoutineRef
 import app.gripbridge.core.TakeMacroSettings
 import app.gripbridge.interop.Action
 import app.gripbridge.interop.ActionId
+import app.gripbridge.interop.Profile
 import app.gripbridge.interop.AndroidPhoneDevice
 import app.gripbridge.interop.GadgetbridgeRegistration
 import java.util.UUID
@@ -70,8 +71,8 @@ class GadgetbridgeRefreshProbe {
             waitFor { app.packageName in bridge.mediaTargets() && activity.hasWindowFocus() }
             val routine = RoutineRef(UUID.randomUUID().toString())
             val otherRoutine = RoutineRef(UUID.randomUUID().toString())
-            lateinit var watchProfile: NamedRemoteProfiles.Profile
-            lateinit var otherProfile: NamedRemoteProfiles.Profile
+            lateinit var watchProfile: Profile
+            lateinit var otherProfile: Profile
             runner.runOnMainSync {
                 check(bridge.createNamedRemoteProfile("Watch fixture ${routine.id.take(8)}") == null)
                 check(bridge.saveTakeMacroSettings(routine, TakeMacroSettings(name = "Previous song",
@@ -149,6 +150,17 @@ class GadgetbridgeRefreshProbe {
             sendFromFixture(checkNotNull(bridge.gadgetbridgeAction), 1)
             check(nextTrack.poll(4, TimeUnit.SECONDS) != null) { "Locked gesture did not use the new profile." }
             check(nextTrack.poll(500, TimeUnit.MILLISECONDS) == null && playback.isEmpty())
+
+            runner.runOnMainSync {
+                bridge.runTakeMacroFromUi(otherRoutine, delayMs = 5_000, description = "Fixture countdown",
+                    keepAwakeForCountdown = true)
+                check(bridge.routineArmed)
+            }
+            sendFromFixture(checkNotNull(bridge.gadgetbridgeAction), 1)
+            waitFor { bridge.gadgetbridgeFeedback.contains("A routine is already running.") }
+            check(nextTrack.poll(350, TimeUnit.MILLISECONDS) == null) { "The gesture started a second routine." }
+            check(nextTrack.poll(6, TimeUnit.SECONDS) != null) { "The original countdown did not run." }
+            check(nextTrack.poll(500, TimeUnit.MILLISECONDS) == null) { "The blocked gesture was replayed." }
             checkDuplicateAfterRefresh()
             check(lock.isKeyguardLocked)
         } finally {
@@ -171,6 +183,8 @@ class GadgetbridgeRefreshProbe {
             check(input.listening)
         }
         try {
+            app.sendBroadcast(Intent(action).setPackage(app.packageName).putExtra("button_id", 3))
+            check(received.poll(350, TimeUnit.MILLISECONDS) == null) { "An app without the sender permission was accepted." }
             sendFromFixture(action, 1)
             check(received.poll(4, TimeUnit.SECONDS) == GadgetbridgeGesture.SINGLE)
             runner.runOnMainSync { input.listen(action) }

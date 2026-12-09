@@ -45,6 +45,10 @@ internal class CasioSetupPanel(
         val select = ui.action("Choose paired watch", onClick = chooseWatch)
         val next = ui.action("Start bridge", primary = true) {
             when {
+                service.hasPermissions() && service.bluetoothEnabled &&
+                    service.savedCasioWatchAddress != null && service.casioWatchAddress == null -> {
+                    if (!service.setCasioWatchEnabled(true)) Toast.makeText(activity, service.remoteFeedback, Toast.LENGTH_LONG).show()
+                }
                 !service.hasPermissions() || !service.bluetoothEnabled || !service.active -> startBridge()
                 testWatch == null -> {
                     val watch = service.casioWatchAddress ?: return@action
@@ -68,13 +72,14 @@ internal class CasioSetupPanel(
 
         refresh = {
             val address = service.casioWatchAddress
+            val saved = service.savedCasioWatchAddress
             if (testWatch != null && (address != testWatch ||
                     service.activeRemoteProfile.id != testProfile || !service.inputIdentificationActive)) stopTest()
             val listening = testWatch != null
-            if (address != knownWatch && service.hasPermissions()) {
-                knownWatch = address
+            if (saved != knownWatch && service.hasPermissions()) {
+                knownWatch = saved
                 watchName = try {
-                    service.pairedCasioWatches().firstOrNull { it.address == address }?.name
+                    service.pairedCasioWatches().firstOrNull { it.address == saved }?.name
                 } catch (_: SecurityException) {
                     null
                 }
@@ -84,7 +89,8 @@ internal class CasioSetupPanel(
             val instruction = when {
                 !service.hasPermissions() -> "Allow Nearby devices access to find your watch."
                 !service.bluetoothEnabled -> "Turn on Bluetooth to use your watch."
-                address == null -> "Choose your watch. If it’s missing, pair it in Android’s Bluetooth settings first."
+                saved == null -> "Choose your watch. If it’s missing, pair it in Android’s Bluetooth settings first."
+                address == null -> "${watchName ?: "Casio watch"} is off. Turn it on to use its saved assignments."
                 !service.active -> "${watchName ?: "Casio watch"} selected. Start the bridge to listen."
                 !listening -> "Test a watch button before choosing what it does."
                 detected != null -> "${detected.label} detected. Actions are paused until you finish setup."
@@ -94,13 +100,14 @@ internal class CasioSetupPanel(
             }
             if (step.text.toString() != instruction) step.text = instruction
             select.visibility = if (service.hasPermissions() && service.bluetoothEnabled && !listening) View.VISIBLE else View.GONE
-            val selectionLabel = if (address == null) "Choose paired watch" else "Change watch"
+            val selectionLabel = if (saved == null) "Choose paired watch" else "Change watch"
             if (select.text.toString() != selectionLabel) select.text = selectionLabel
-            val needsWatch = address == null && service.hasPermissions() && service.bluetoothEnabled
+            val needsWatch = saved == null && service.hasPermissions() && service.bluetoothEnabled
             next.visibility = if (needsWatch || listening && detected == null) View.GONE else View.VISIBLE
             val nextLabel = when {
                 !service.hasPermissions() -> "Allow Nearby devices"
                 !service.bluetoothEnabled -> "Turn on Bluetooth"
+                address == null && saved != null -> "Turn on watch"
                 !service.active -> "Start bridge"
                 detected == null -> "Test a watch button"
                 else -> "Assign ${detected.label}"

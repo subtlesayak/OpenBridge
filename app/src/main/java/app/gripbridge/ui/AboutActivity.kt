@@ -48,7 +48,8 @@ class AboutActivity : OpenGripActivity() {
         val version = ui.card(body, prominent = true)
         ui.add(version, ui.text("Version ${info.versionName.orEmpty()} · build ${info.longVersionCode}",
             UiKit.Type.section, bold = true))
-        ui.add(version, ui.text("Connect controllers, cameras and media devices.", secondary = true), 8)
+        ui.add(version, ui.text("Assign controls from watches, grips, controllers, keyboards and the phone to connected devices and routines.",
+            secondary = true), 8)
         ui.add(version, ui.action("Dependencies and licenses") {
             startActivity(Intent(this, NoticesActivity::class.java))
         }, 12)

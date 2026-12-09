@@ -58,6 +58,17 @@ class UiKit(private val context: Context) {
         )
         setOnClickListener { onClick() }
     }
+    internal fun disclosure(label: String, expanded: Boolean = false, onClick: () -> Unit) =
+        action(label, onClick = onClick).apply {
+            iconGravity = MaterialButton.ICON_GRAVITY_END
+            setDisclosureExpanded(this, expanded)
+        }
+
+    internal fun setDisclosureExpanded(button: MaterialButton, expanded: Boolean) {
+        button.setIconResource(if (expanded) R.drawable.ic_expand_less else R.drawable.ic_expand_more)
+        button.stateDescription = if (expanded) "Expanded" else "Collapsed"
+    }
+
     fun toggle(label: String, onChange: (Boolean) -> Unit) = MaterialSwitch(context).apply {
         text = label; textSize = Type.body; setTextColor(tone.text); minHeight = dp(64)
         setPadding(0,dp(12),0,dp(12)); switchPadding = dp(20)
@@ -76,9 +87,15 @@ class UiKit(private val context: Context) {
         }
         return body
     }
-    fun heading(parent: LinearLayout, title: String, description: String) {
-        add(parent,text(title,Type.display,bold=true).apply { isAccessibilityHeading = true },16)
-        add(parent,text(description,secondary=true),8)
+    fun heading(parent: LinearLayout, title: String, description: String? = null) {
+        val configuration = context.resources.configuration
+        val size = when {
+            configuration.fontScale >= 1.3f -> Type.section
+            configuration.screenWidthDp < 360 -> Type.title
+            else -> Type.display
+        }
+        add(parent,text(title,size,bold=true).apply { isAccessibilityHeading = true },16)
+        if (description != null) add(parent,text(description,secondary=true),8)
     }
     fun badge(label: String): TextView = text(label,Type.small,bold=true).apply {
         setTextColor(tone.onContainer)

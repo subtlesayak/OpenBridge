@@ -9,7 +9,7 @@ android {
         applicationId = "app.gripbridge"
         minSdk = 31
         targetSdk = 37
-        versionCode = 133
+        versionCode = 134
         versionName = "0.9.0-dev"
         testInstrumentationRunner = "app.gripbridge.NativeChecks"
     }
@@ -27,6 +27,7 @@ android {
     lint { abortOnError = true }
 }
 dependencies {
+    implementation(project(":bridge-core"))
     implementation(project(":camera-dji-ble"))
     constraints {
         debugImplementation("com.google.guava:guava:33.7.2-android") {

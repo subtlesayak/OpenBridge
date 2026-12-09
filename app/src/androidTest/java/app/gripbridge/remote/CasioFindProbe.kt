@@ -13,7 +13,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.View
-import android.widget.TextView
 import app.gripbridge.BridgeControls
 import app.gripbridge.BridgeService
 import app.gripbridge.MainActivity
@@ -28,6 +27,8 @@ import app.gripbridge.core.PhoneControl
 import app.gripbridge.core.RemoteProfile
 import app.gripbridge.core.RoutineRef
 import app.gripbridge.core.TakeMacroSettings
+import app.gripbridge.interop.ActionStatus
+import app.gripbridge.interop.ProfileAction
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -44,6 +45,7 @@ class CasioFindProbe {
         val keyguard = app.getSystemService(KeyguardManager::class.java)
         val power = app.getSystemService(PowerManager::class.java)
         val notifications = app.getSystemService(NotificationManager::class.java)
+        val mappings = app.getSharedPreferences("mappings", Context.MODE_PRIVATE)
         check(keyguard.isDeviceSecure && !keyguard.isDeviceLocked)
         val activity = runner.startActivitySync(Intent(app, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -80,11 +82,10 @@ class CasioFindProbe {
             waitFor { bridge.active && bridge.remoteActionsArmed }
             runner.runOnMainSync {
                 bridge.setCasioFindAction(CasioFindAction.NEXT_PROFILE)
+                check(mappings.edit().putString("casio_watch", "02:00:00:00:00:C1").commit())
                 check(activity.findViewById<View>(R.id.nav_remote).performClick())
-                val options = arrayListOf<View>()
-                activity.window.decorView.findViewsWithText(options, "More options", View.FIND_VIEWS_WITH_TEXT)
-                check(options.filterIsInstance<TextView>().single { it.text.toString() == "More options" }.performClick())
             }
+            tapVisibleControl("Assignment options")
             tapVisibleControl("Saved mappings")
             tapVisibleControl("Casio watch")
             visibleControl("Done")
@@ -111,8 +112,13 @@ class CasioFindProbe {
                 val firstReceipt = SystemClock.elapsedRealtimeNanos()
                 find(firstReceipt)
                 check(bridge.remoteProfile == RemoteProfile.CAMERA)
+                val change = checkNotNull(bridge.latestAssignment)
+                check(change.profile.name == "Second")
+                check(change.outputs.single().action.id == ProfileAction.NEXT_CONTROL_TARGET.capability.id)
+                check(change.outputs.single().receipt?.status == ActionStatus.CONFIRMED)
                 find(firstReceipt)
                 check(bridge.remoteProfile == RemoteProfile.CAMERA)
+                check(bridge.latestAssignment === change)
                 for (target in listOf(RemoteProfile.ANDROID_MEDIA, RemoteProfile.DESKTOP_MEDIA, RemoteProfile.CAMERA)) {
                     find()
                     check(bridge.remoteProfile == target)
@@ -123,6 +129,7 @@ class CasioFindProbe {
                 val firstProfileReceipt = SystemClock.elapsedRealtimeNanos()
                 find(firstProfileReceipt)
                 check(bridge.activeRemoteProfile.id.isEmpty())
+                check(bridge.latestAssignment?.outputs?.single()?.action?.id == ProfileAction.NEXT_PROFILE.capability.id)
                 find(firstProfileReceipt)
                 check(bridge.activeRemoteProfile.id.isEmpty())
                 for (name in listOf("First", "Second")) {
@@ -165,7 +172,7 @@ class CasioFindProbe {
             runner.runOnMainSync {
                 val shortcut = RoutineRef(UUID.randomUUID().toString())
                 check(bridge.saveTakeMacroSettings(shortcut, TakeMacroSettings(name = "Test app shortcut",
-                    cameraEnabled = false, phoneControl = PhoneControl.OPEN_APP, shortcutApp = app.packageName)))
+                    cameraEnabled = false, phoneControl = PhoneControl.OPEN_APP, phoneShortcutValue = app.packageName)))
                 bridge.setCasioFindAction(CasioFindAction.ROUTINE, shortcut)
                 decodedGesture.invoke(bridge, WatchButton.LOWER_LEFT, SystemClock.elapsedRealtimeNanos())
             }
@@ -181,6 +188,7 @@ class CasioFindProbe {
             }
             runner.runOnMainSync {
                 if (bound.count == 0L) bridge.stopBridge()
+                mappings.edit().remove("casio_watch").apply()
                 app.unbindService(connection)
                 activity.finish()
             }

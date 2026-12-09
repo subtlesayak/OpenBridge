@@ -26,7 +26,13 @@ import app.gripbridge.core.MediaMappingAction
 import app.gripbridge.core.PadAction
 import app.gripbridge.core.PadButton
 import app.gripbridge.core.RoutineRef
+import app.gripbridge.core.SonyKey
 import app.gripbridge.core.TakeMacroSettings
+import app.gripbridge.interop.ActionId
+import app.gripbridge.interop.ActionStatus
+import app.gripbridge.interop.RideHighlightDevice
+import app.gripbridge.interop.RoutineAssignmentRouting
+import app.gripbridge.interop.RoutineStartControl
 import java.io.StringWriter
 import java.time.Instant
 import java.util.UUID
@@ -62,6 +68,12 @@ class RideRoutineTimestampProbe {
         check(app.bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE))
         try {
             check(bound.await(10, TimeUnit.SECONDS))
+            fun checkResult(action: ActionId, status: ActionStatus = ActionStatus.CONFIRMED) {
+                runner.runOnMainSync {
+                    val output = checkNotNull(bridge.latestAssignment).outputs.single()
+                    check(output.action.id == action && output.receipt?.status == status) { output }
+                }
+            }
             val routine = RoutineRef(UUID.randomUUID().toString())
             val watchRoutine = RoutineRef(UUID.randomUUID().toString())
             val mixedRoutine = RoutineRef(UUID.randomUUID().toString())
@@ -99,6 +111,7 @@ class RideRoutineTimestampProbe {
                 bridge.acceptGamepad("Test controller", PadButton.SOUTH, dryRun = false, eventUptimeMs = pressUptime)
             }
             waitFor { RideSessionService.state.value?.markers == 1 }
+            checkResult(RoutineAssignmentRouting.actionId(routine.id))
 
             val cameraClosed = bridge.dji.javaClass.getDeclaredField("onControlLinkClosed")
                 .apply { isAccessible = true }.get(bridge.dji) as Function0<*>
@@ -123,6 +136,8 @@ class RideRoutineTimestampProbe {
                     watchGesture.invoke(bridge, button, watchPress)
                 }
                 waitFor { RideSessionService.state.value?.markers == index + 2 }
+                checkResult(if (button == WatchButton.LOWER_RIGHT) RideHighlightDevice.addHighlight.id
+                    else RoutineAssignmentRouting.actionId(watchRoutine.id))
                 wallTime
             }
             waitFor(timeoutMillis = 12_000) {
@@ -180,14 +195,34 @@ class RideRoutineTimestampProbe {
 
             waitFor { activity.hasWindowFocus() }
             runner.runOnMainSync {
+                check(bridge.setGamepadAction(PadButton.PHONE_1, PadAction.RIDE_HIGHLIGHT))
+                check(bridge.setSonyRideMarkerKey(SonyKey.MOVIE))
                 val startRoutine = bridge.prepareRideStartRoutine(routine)
                 activity.startService(RideSessionService.startCommand(activity) { id ->
                     check(startRoutine(id) == null)
                 })
             }
             waitFor { RideSessionService.state.value?.markers == 1 }
+            checkResult(RoutineAssignmentRouting.actionId(routine.id))
+            runner.runOnMainSync {
+                check(bridge.latestAssignment?.input?.trigger?.control == RoutineStartControl.RIDE_START.id)
+                bridge.pressPhoneButton(PadButton.PHONE_1)
+            }
+            waitFor { RideSessionService.state.value?.markers == 2 }
+            checkResult(RideHighlightDevice.addHighlight.id)
+
+            val sonyPacket = BridgeService::class.java.getDeclaredMethod("acceptRemotePacket", ByteArray::class.java,
+                Long::class.javaPrimitiveType).apply { isAccessible = true }
+            runner.runOnMainSync {
+                sonyPacket.invoke(bridge, byteArrayOf(1, 0x0F), SystemClock.elapsedRealtimeNanos())
+                sonyPacket.invoke(bridge, byteArrayOf(1, 0x0E), SystemClock.elapsedRealtimeNanos())
+            }
+            waitFor { RideSessionService.state.value?.markers == 3 }
+            checkResult(RideHighlightDevice.addHighlight.id)
             stopRide(activity, checkNotNull(RideSessionService.state.value?.rideId))
             waitFor { RideSessionService.state.value?.let { it.rideId == null && !it.saving } == true }
+            runner.runOnMainSync { bridge.pressPhoneButton(PadButton.PHONE_1) }
+            checkResult(RideHighlightDevice.addHighlight.id, ActionStatus.FAILED)
         } finally {
             shell("input keyevent KEYCODE_WAKEUP")
             if (testProviderAdded) location.removeTestProvider(gps)

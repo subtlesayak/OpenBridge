@@ -1,6 +1,5 @@
 package app.gripbridge.interop
 
-import app.gripbridge.core.MacroStepPolicy
 import app.gripbridge.core.MediaMappingAction
 import app.gripbridge.core.RoutineStepKind
 import app.gripbridge.core.TakeMacroSettings
@@ -11,7 +10,7 @@ class RoutinePlanTest {
     private val media = RoutineStep.BuiltIn(RoutineStepKind.PHONE.name)
     private val obs = RoutineStep.BuiltIn(RoutineStepKind.OBS.name)
     private val shutter = RoutineStep.DeviceAction(Action(DeviceId("saved-camera"), ActionId("camera.capture_photo")),
-        MacroStepPolicy(9, continueOnFailure = true))
+        RoutineStepPolicy(9, continueOnFailure = true))
 
     @Test
     fun mixedOrderSurvivesTheLocalSaveAndLegacyOrderRemainsUsable() {
@@ -31,9 +30,16 @@ class RoutinePlanTest {
     fun anUnreadablePlanRequiresReassignmentInsteadOfFallingBackToItsLegacySteps() {
         val malformed = "v1\nbuiltin|OBS\nbuiltin|OBS\ndevice|10|false|camera|capture"
         val read = RoutinePlan.read(malformed, RoutineStepKind.slots)
-        assertEquals(listOf(RoutineStep.DeviceAction(null, MacroStepPolicy(7))), read)
+        assertEquals(listOf(RoutineStep.DeviceAction(null, RoutineStepPolicy(7))), read)
         val settings = TakeMacroSettings(cameraEnabled = false, obsRecording = true, devicePlan = read)
         assertEquals(read + obs, settings.steps())
         assertTrue(settings.hasActions)
+    }
+
+    @Test
+    fun anInvalidPortableLabelLeavesThePlanRequiringReassignment() {
+        val malformed = "v2\nbuiltin|PHONE\nreassign|11|true|invalid!|invalid!"
+        assertEquals(listOf(RoutineStep.DeviceAction(null, RoutineStepPolicy(7))),
+            RoutinePlan.read(malformed, RoutineStepKind.slots))
     }
 }

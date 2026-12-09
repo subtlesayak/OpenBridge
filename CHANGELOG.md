@@ -1,5 +1,13 @@
 # Changelog
 
+## Code134 control assignments preview · 2026-12-09
+
+- See one row per physical control. Open it to assign the press types Android can detect. Test controls identifies supported gestures with mapped actions paused.
+- Use a scrollable assignment editor with visible actions at larger text sizes. Ending a test returns to the control list with its groups still open.
+- Restore direct device assignments from a portable profile by choosing local controls and outputs.
+- Review affected assignments before forgetting a device. Add the same device again to recover its saved mappings.
+- Open a saved computer or camera for its own direct controls. The separate bridge core handles registration, assignments, and routine execution.
+
 ## Code133 device setup preview · 2026-12-08
 
 - Test controls from a saved input. The test identifies that device’s controls while assignments are paused, and Done testing returns to the device.

@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import app.gripbridge.core.MediaMappingAction
 import app.gripbridge.core.TargetDelivery
 
@@ -24,9 +25,15 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
     val pairing get() = attempt?.pairingReady != null
     val connected get() = attempt?.connected == true
     val connecting get() = attempt != null && !pairing && !connected
+    val targetAddress get() = attempt?.host?.address
     val keepsManualRoutines get() = attempt?.keepForManualRoutines == true
     var status = "Desktop disconnected"
         private set
+    private var statusAddress: String? = null
+
+    fun statusFor(address: String) = status.takeIf { statusAddress == address }
+
+    fun connectedAt(address: String) = attempt?.takeIf { it.connected && it.host?.address == address }?.openedAtNanos
 
     data class Computer(val address: String, val name: String)
 
@@ -39,15 +46,20 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
             .sortedBy { it.name }
     }
 
-    fun connect(address: String, keepForManualRoutines: Boolean) {
-        stop()
+    fun connect(address: String, keepForManualRoutines: Boolean): Boolean {
         val computer = catchPermission(null) { bondedComputers().firstOrNull { it.address == address } }
         if (computer == null) {
-            status = "Pair a computer in Bluetooth settings and select it here."
-            return
+            if (attempt == null) {
+                statusAddress = address
+                status = "Pair this computer in Android Bluetooth settings."
+            }
+            return false
         }
 
-        open(Connection(computer, keepForManualRoutines = keepForManualRoutines), 20_000)
+        stop()
+        val connection = Connection(computer, keepForManualRoutines = keepForManualRoutines)
+        open(connection, 20_000)
+        return attempt === connection
     }
 
     fun pair(onReady: () -> Unit) {
@@ -57,6 +69,7 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
 
     private fun open(request: Connection, timeoutMs: Long) {
         attempt = request
+        statusAddress = request.host?.address
         status = "Opening Bluetooth HID…"
         if (!catchPermission(false) { adapter?.getProfileProxy(app, request, BluetoothProfile.HID_DEVICE) == true }) {
             stop("Bluetooth HID Device is unavailable.")
@@ -68,6 +81,7 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
     fun stop(message: String = "Desktop disconnected") {
         val current = attempt
         attempt = null
+        statusAddress = current?.host?.address
         status = message
         if (current == null) return
         handler.removeCallbacks(current.timeout)
@@ -97,14 +111,15 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
                 expected == null -> TargetDelivery.failed("Connect the selected computer in Devices → Outputs.")
                 routineConnection(address) !== expected ->
                     TargetDelivery.failed("Computer connection changed. Trigger the routine again.")
-                else -> dispatch(action)
+                else -> dispatch(checkNotNull(address), action)
             }
         }
     }
 
-    fun dispatch(action: MediaMappingAction): TargetDelivery {
+    fun dispatch(address: String, action: MediaMappingAction): TargetDelivery {
         val current = attempt ?: return TargetDelivery.failed("Connect the selected computer in Devices → Outputs.")
         val host = current.host ?: return TargetDelivery.failed("Finish pairing and select the computer.")
+        if (host.address != address) return TargetDelivery.failed("Connect the selected computer in Devices → Outputs.")
         val proxy = current.proxy ?: return TargetDelivery.failed("Waiting for Bluetooth HID.")
         if (!current.connected || !catchPermission(false) { host.bondState == BluetoothDevice.BOND_BONDED }) {
             return TargetDelivery.failed("The selected computer is disconnected.")
@@ -137,6 +152,7 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
         var proxy: BluetoothHidDevice? = null
         var registrationRequested = false
         var connected = false
+        var openedAtNanos = 0L
         var activeReport: ByteArray? = null
         val timeout = Runnable {
             if (attempt === this) stop(if (host == null) "Laptop pairing timed out." else "Laptop did not connect.")
@@ -155,7 +171,7 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
                 if (attempt !== this@Connection) return
                 if (!registered) {
                     registrationRequested = false
-                    stop("Android ended desktop HID registration. Reconnect from Remote.")
+                    stop("Android ended the computer connection. Reconnect in Devices → Outputs.")
                     return
                 }
                 if (host == null) {
@@ -193,13 +209,14 @@ internal class DesktopHidOutput(context: Context, private val onLinkChanged: () 
                             return
                         }
                         if (connected) return
+                        openedAtNanos = SystemClock.elapsedRealtimeNanos()
                         connected = true
                         handler.removeCallbacks(timeout)
                         status = "Desktop connected"
                         onLinkChanged()
                     }
                     BluetoothProfile.STATE_DISCONNECTING, BluetoothProfile.STATE_DISCONNECTED ->
-                        stop("Desktop disconnected. Reconnect from Remote.")
+                        stop("Computer disconnected. Reconnect in Devices → Outputs.")
                 }
             }
 

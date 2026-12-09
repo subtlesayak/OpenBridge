@@ -66,9 +66,19 @@ class DjiCameraClient(
     var autoConnectSaved: Boolean
         get() = prefs.getBoolean("auto_connect_saved",true)
         set(value) { prefs.edit().putBoolean("auto_connect_saved",value).apply() }
-    fun forgetSavedCamera() {
-        check(cameraMemory.forget()) { "Could not clear saved camera; try again" }
-        log("Saved camera shortcut cleared; camera pairing kept"); changed()
+    fun forgetSavedCamera() = forgetCameraShortcut(savedCamera?.address)
+
+    fun forgetRememberedCamera(address: String) {
+        check(savedCameras.any { it.address == address }) { "This camera is no longer saved." }
+        forgetCameraShortcut(address)
+    }
+
+    private fun forgetCameraShortcut(address: String?) {
+        val removed = if (address == savedCamera?.address) cameraMemory.forget()
+            else prefs.edit().remove("bookmark_$address").commit()
+        check(removed) { "Couldn’t forget the saved camera. Check phone storage and retry." }
+        log("Saved camera shortcut cleared; camera pairing kept")
+        changed()
     }
     private val random = SecureRandom()
     private val handler = Handler(Looper.getMainLooper())
@@ -385,7 +395,7 @@ class DjiCameraClient(
         if (job.offset == 0 && limit != null && now >= limit.deadlineMs) {
             writes.removeFirst()
             job.done(false)
-            log("Dropped unsent camera macro write after deadline")
+            log("Dropped unsent camera command after deadline")
             pump()
             return
         }

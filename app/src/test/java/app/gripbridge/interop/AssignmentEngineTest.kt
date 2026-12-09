@@ -1,11 +1,11 @@
 package app.gripbridge.interop
 
 import app.gripbridge.core.MappingAction
-import app.gripbridge.core.SonyKey
-import app.gripbridge.core.TargetDelivery
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.avmedia.gshockapi.io.IO.WatchButton
 
 class AssignmentEngineTest {
     @Test
@@ -74,50 +74,16 @@ class AssignmentEngineTest {
     }
 
     @Test
-    fun gripMovieUsesNormalizedActivationAndForwardsCameraReceipt() {
-        val acknowledged = TargetDelivery(TargetDelivery.State.ACKNOWLEDGED, "Recording started")
-        val received = mutableListOf<TargetDelivery>()
-        var finish: ((TargetDelivery) -> Unit)? = null
-
-        val outcome = DjiAssignmentRouting.dispatch(
-            LegacyInputEvents.gripInput(DeviceId("grip"), SonyKey.MOVIE, 91),
-            MappingAction.TOGGLE_RECORDING, false, DeviceId("camera"),
-            send = { mapping, modeAware, event, onReceipt ->
-                assertEquals(MappingAction.TOGGLE_RECORDING, mapping)
-                assertEquals(false, modeAware)
-                assertEquals(Gesture.ACTIVATE, event.trigger.gesture)
-                assertEquals(ControlId("MOVIE"), event.trigger.control)
-                assertEquals(91L, event.receivedAtNanos)
-                finish = onReceipt
-            },
-            onReceipt = { received.add(it) },
-        )
-
-        assertEquals(AssignmentEngine.Outcome.DISPATCHED, outcome)
-        assertEquals(emptyList<TargetDelivery>(), received)
-        checkNotNull(finish)(acknowledged)
-        assertEquals(listOf(acknowledged), received)
-    }
-
-    @Test
-    fun watchShutterUsesTheSameOutputContractAndPreservesModeAwareDispatch() {
-        val blocked = TargetDelivery.failed("Camera asleep")
-        val input = LegacyInputEvents.watchInput(DeviceId("watch"), WatchButton.FIND_PHONE, 50)
-        val received = mutableListOf<TargetDelivery>()
-
-        DjiAssignmentRouting.dispatch(
-            input, MappingAction.CAPTURE_PHOTO, true, DeviceId("camera"),
-            send = { mapping, modeAware, event, onReceipt ->
-                assertEquals(MappingAction.CAPTURE_PHOTO, mapping)
-                assertEquals(true, modeAware)
-                assertEquals(DeviceId("watch"), event.trigger.device)
-                assertEquals(ControlId("FIND_PHONE"), event.trigger.control)
-                assertEquals(50L, event.receivedAtNanos)
-                onReceipt(blocked)
-            },
-            onReceipt = { received.add(it) },
-        )
-
-        assertEquals(listOf(blocked), received)
+    fun djiExplicitAndModeAwareShuttersKeepDistinctCapabilitiesAndReceipts() {
+        val photo = checkNotNull(DjiAssignmentRouting.actionId(MappingAction.CAPTURE_PHOTO))
+        val shutter = checkNotNull(DjiAssignmentRouting.actionId(MappingAction.CAPTURE_PHOTO, modeAware = true))
+        assertEquals(CameraOperation.PHOTO.action, photo)
+        assertEquals(MappingAction.CAPTURE_PHOTO, DjiAssignmentRouting.mapping(shutter))
+        assertEquals(2, DjiAssignmentRouting.capabilities.actions.count { it.id in setOf(photo, shutter) })
+        assertTrue(DjiAssignmentRouting.isModeAware(shutter))
+        assertFalse(DjiAssignmentRouting.observesCompletion(shutter, inVideoMode = false))
+        assertTrue(DjiAssignmentRouting.observesCompletion(shutter, inVideoMode = true))
+        assertFalse(DjiAssignmentRouting.observesCompletion(photo, inVideoMode = false))
+        assertNull(DjiAssignmentRouting.actionId(MappingAction.UNASSIGNED))
     }
 }

@@ -76,7 +76,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <service android:name=".remote.CasioHandsFreeService" android:exported="false"
+        <service android:name=".remote.HandsFreePhoneService" android:exported="false"
             android:foregroundServiceType="connectedDevice|location|microphone" />
         <service android:name=".sessions.RideSessionService" android:exported="false" android:foregroundServiceType="location" />
         <service android:name=".remote.MediaSessionAccessService" android:label="@string/media_control_label"

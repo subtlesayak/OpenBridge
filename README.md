@@ -2,11 +2,11 @@
 
 **Use the buttons you already own to control your cameras, phone, and computer.**
 
-OpenBridge runs on your Android phone. Connect a watch, grip, or controller, pick a button, and choose what it does. You can take a DJI photo from a Sony grip, turn on the phone’s flashlight from a Casio watch, or make one press run several actions in order.
+OpenBridge runs on your Android phone. Add a watch, grip, controller, or keyboard, pick a control, and choose what it does. You can take a DJI photo from a Sony grip, turn on the phone’s flashlight from a Casio watch, or make one press run several actions in order. The phone’s four on-screen buttons use the same assignments.
 
 [Download the signed Android preview](https://github.com/subtlesayak/OpenBridge/releases/latest) · [Changelog](CHANGELOG.md) · [Device-to-device examples](#device-to-device-use-cases)
 
-The current signed preview is Code133. Requires Android 12 or later.
+The current signed preview is Code134. Requires Android 12 or later.
 
 ## What is OpenBridge good for?
 
@@ -37,11 +37,11 @@ Each row is an example assignment. You choose what each button does in your acti
 
 Use **Settings → Test a button** to listen for any input. The four on-screen buttons are under **Devices → Outputs → Phone controls**. After adding an OBS Studio connection, choose **Start recording** or **Stop recording** from its device controls, an assignment, or a routine.
 
-Use **Assignments** to review saved controls and **Routines** for reusable action sequences. **Settings → Latest activity → Recent assignment results** shows each destination and whether its action was sent, acknowledged, confirmed, failed, or left unconfirmed. A result is confirmed when the output reports the expected state.
+Use **Assignments** to review what each control does and **Routines** for reusable action sequences. Open a digital keyboard or gamepad control to see which press types it supports. You can assign single, double, triple, and long presses independently where Android reports the physical key. **Settings → Latest activity → Recent assignment results** shows each destination and its result. A result is confirmed when the output reports the expected state.
 
 ## Profiles, routines, and compatibility
 
-Use **Routines → Action sharing** to let several inputs reuse an action or routine. Phone buttons use the same picker as connected inputs. Portable profile files carry routines and profile mappings. When an import shows **Reassign**, choose the local destination again. Assignments tied to specific registered devices stay on the original installation.
+Use **Assignments → Assignment options → Action sharing** to let several inputs reuse an action or routine. **Assignments → Profile → Profile files** exports assignment and routine descriptions. Select the imported profile, choose **Restore imported assignments**, and match the controls and outputs on your phone. In a routine, steps marked **Choose output** need a local destination.
 
 Start a routine from a button, **Run now**, a countdown, a schedule, or a confirmed DJI recording event. Set a timeout and a stop-or-continue choice for each step. Android alarm access enables clock-time wake-up for an armed routine. An app shortcut requested while the phone is locked uses a tap-to-open notification.
 
@@ -49,13 +49,13 @@ Ride logs and GPX, CSV, or JSON exports are under **Settings → Ride sessions**
 
 Camera controls depend on what the selected model reports. The DJI Osmo Action 6 and Insta360 X4 have physical capture results. Sony Wi-Fi actions are available when the camera advertises them. DJI Action 4, Action 5 Pro, and Osmo 360 profiles await hardware verification.
 
-Android reports standard controller and keyboard input while OpenBridge has focus. **Settings → Inspect nearby Bluetooth devices** shows advertisements and exposed service details. Assigning controls requires a supported adapter.
+Android delivers standard controller and keyboard input while OpenBridge has focus. Digital keys can expose multiple press types. Thumbstick directions and controls also reported as analog axes use a single activation. **Settings → Inspect nearby Bluetooth devices** shows advertisements and exposed service details. Assigning controls requires a supported adapter.
 
 For a compatible Gadgetbridge watch, open **Devices → + → Input device** and choose the Gadgetbridge guide. Copy the broadcast action into Gadgetbridge’s **Broadcast message to send**, enable **Send broadcast** for the gesture, and assign a saved routine. A directly paired Casio uses its own OpenBridge input. [Gadgetbridge button documentation](https://gadgetbridge.org/internals/automations/intents-gadget/#huami-gadgets-with-a-button)
 
 ## Cameraderie
 
-[Cameraderie](https://github.com/subtlesayak/cameraderie) handles live view, camera galleries, verified imports, editing, and matching footage to ride markers. OpenBridge handles inputs, device actions, routines, and ride telemetry. Both apps share DJI Bluetooth discovery and camera-control modules. Each manages its own camera sessions.
+[Cameraderie](https://github.com/subtlesayak/cameraderie) handles live view, camera galleries, verified imports, editing, and matching footage to ride markers. Use **Settings → Open Cameraderie** to release an idle camera connection and open Cameraderie. Both apps share DJI Bluetooth discovery and camera-control modules. Each manages its own camera sessions.
 
 ## Build from source
 

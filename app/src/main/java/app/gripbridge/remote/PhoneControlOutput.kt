@@ -9,11 +9,13 @@ import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.net.Uri
 import android.os.VibrationEffect
 import android.os.VibratorManager
 import android.service.notification.Condition
 import app.gripbridge.MainActivity
+import app.gripbridge.core.MediaMappingAction
 import app.gripbridge.core.PhoneControl
 import app.gripbridge.core.TargetDelivery
 
@@ -27,7 +29,7 @@ internal class PhoneControlOutput(private val context: Context) {
         when (action) {
             PhoneControl.FLASHLIGHT_ON, PhoneControl.FLASHLIGHT_OFF -> flashlight(action == PhoneControl.FLASHLIGHT_ON)
             PhoneControl.DND_ON, PhoneControl.DND_OFF -> dnd(action == PhoneControl.DND_ON)
-            PhoneControl.OPEN_APP -> TargetDelivery.failed("Choose an installed app for this action.")
+            else -> action.volume?.let(::volume) ?: TargetDelivery.failed("Set up this phone shortcut first.")
         }
     } catch (_: SecurityException) {
         TargetDelivery.failed("Android denied access for this phone action. Check Permissions in Settings.")
@@ -35,6 +37,19 @@ internal class PhoneControlOutput(private val context: Context) {
         TargetDelivery.failed("The flashlight is unavailable. Close apps using the phone camera and try again.")
     } catch (_: IllegalArgumentException) {
         TargetDelivery.failed("Android no longer reports this phone action as available.")
+    }
+
+    private fun volume(action: MediaMappingAction): TargetDelivery {
+        val audio = context.getSystemService(AudioManager::class.java)
+        if (audio.isVolumeFixed) return TargetDelivery.failed("Android has fixed media volume.")
+        val adjustment = when (action) {
+            MediaMappingAction.VOLUME_UP -> AudioManager.ADJUST_RAISE
+            MediaMappingAction.VOLUME_DOWN -> AudioManager.ADJUST_LOWER
+            MediaMappingAction.MUTE -> AudioManager.ADJUST_TOGGLE_MUTE
+            else -> return TargetDelivery.failed("Phone volume action unavailable.")
+        }
+        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, adjustment, 0)
+        return TargetDelivery.sent("Phone media volume change requested.")
     }
 
     @SuppressLint("MissingPermission")

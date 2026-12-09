@@ -1,24 +1,40 @@
 package app.gripbridge.remote
 
+import app.gripbridge.interop.RoutineStepPolicy
 import android.content.SharedPreferences
 import app.gripbridge.core.TakeMacro
-import app.gripbridge.core.MacroStepPolicy
+import app.gripbridge.core.RoutineRef
 import app.gripbridge.core.RoutineStepKind
 import app.gripbridge.core.assignableRemoteKeys
 import app.gripbridge.interop.Action
+import app.gripbridge.interop.ActionCapability
 import app.gripbridge.interop.ActionId
+import app.gripbridge.interop.AdapterId
+import app.gripbridge.interop.ControlId
+import app.gripbridge.interop.Device
+import app.gripbridge.interop.DeviceAssignments
+import app.gripbridge.interop.DeviceCapabilities
+import app.gripbridge.interop.Profile
+import app.gripbridge.interop.DeviceDirectory
 import app.gripbridge.interop.DeviceId
+import app.gripbridge.interop.DeviceRef
+import app.gripbridge.interop.Gesture
+import app.gripbridge.interop.PortableDeviceAssignments
 import app.gripbridge.interop.RoutinePlan
+import app.gripbridge.interop.RoutineActionDescription
 import app.gripbridge.interop.RoutineStep
+import app.gripbridge.interop.Trigger
 import java.lang.reflect.Proxy
 import org.junit.Assert.*
 import org.junit.Test
 
 class NamedRemoteProfilesTest {
+    private val noDevices = DeviceDirectory(emptyMap())
+
     @Test fun routineCopyKeepsLocalBindingsAndPortableExportKeepsOnlyReassignmentSteps() {
         val key = "take_START_${RoutinePlan.FIELD}"
         val action = RoutineStep.DeviceAction(Action(DeviceId("private-local-device"), ActionId("private-local-action")),
-            MacroStepPolicy(11, continueOnFailure = true))
+            RoutineStepPolicy(11, continueOnFailure = true))
         val steps = listOf(action, RoutineStep.BuiltIn("CAMERA"))
         val stored = checkNotNull(RoutinePlan.encode(steps))
         val defaults = preferences()
@@ -28,7 +44,7 @@ class NamedRemoteProfilesTest {
 
         assertTrue(profiles.createCopy("Routine copy"))
         assertEquals(stored, profiles.settings.getString(key, null))
-        val exported = profiles.exportActive()
+        val exported = profiles.exportActive(noDevices)
         val text = exported.decodeToString()
         assertTrue(text.contains("format=opengrip-profile-22"))
         assertFalse(text.contains("private-local-device"))
@@ -38,6 +54,45 @@ class NamedRemoteProfilesTest {
         assertEquals(true, profiles.settings.all["take_START_camera_enabled"])
         assertEquals(listOf(action.copy(action = null), RoutineStep.BuiltIn("CAMERA")),
             RoutinePlan.read(profiles.settings.getString(key, null), RoutineStepKind.slots))
+    }
+
+    @Test fun exportedRoutineKeepsActionDescriptionsAndPoliciesWithoutBindingImportedSteps() {
+        val cameraRef = DeviceRef(AdapterId("camera-test"), "local-camera-key")
+        val deviceId = DeviceId("local-camera-id")
+        val photo = ActionId("local-camera-photo-action")
+        val stop = ActionId("local-camera-stop-action")
+        val camera = Device(deviceId, cameraRef.adapter, "Helmet camera 02:00:00:00:00:01",
+            DeviceCapabilities(actions = listOf(ActionCapability(photo, "Take photo"), ActionCapability(stop, "Stop recording"))))
+        val directory = DeviceDirectory(mapOf(cameraRef to camera))
+        val first = RoutineStep.DeviceAction(Action(deviceId, photo), RoutineStepPolicy(11, continueOnFailure = true))
+        val second = RoutineStep.DeviceAction(Action(deviceId, stop), RoutineStepPolicy(17))
+        val phone = RoutineStep.BuiltIn("PHONE")
+        val routineId = "1c124fa3-b178-4d74-aed3-ef338bd8454f"
+        val prefix = "take_$routineId"
+        val planKey = "${prefix}_${RoutinePlan.FIELD}"
+        val defaults = preferences()
+        defaults.edit().putString(RoutineRef.LIST_KEY, routineId).putString("${prefix}_name", "Camera take")
+            .putString("${prefix}_phone_action", "PLAY_PAUSE")
+            .putString(planKey, RoutinePlan.encode(listOf(first, phone, second))).commit()
+        val copies = mutableMapOf<String, SharedPreferences>()
+        val profiles = NamedRemoteProfiles(preferences(), defaults) { id -> copies.getOrPut(id, ::preferences) }
+
+        val exported = profiles.exportActive(directory)
+        val text = exported.decodeToString()
+        assertTrue(text.contains("format=opengrip-profile-25"))
+        for (secret in listOf(cameraRef.localId, deviceId.value, photo.value, stop.value, "02:00:00:00:00:01")) {
+            assertFalse(text.contains(secret))
+        }
+        val document = PortableRemoteProfile.decode(exported.inputStream())
+        val imported = checkNotNull(profiles.importProfile(document))
+        assertTrue(profiles.select(imported))
+        val deviceLabel = "Helmet camera Bluetooth device"
+        val expected = listOf(first.copy(action = null, original = RoutineActionDescription(deviceLabel, "Take photo")),
+            phone, second.copy(action = null, original = RoutineActionDescription(deviceLabel, "Stop recording")))
+        val importedPlan = profiles.settings.getString(planKey, null)
+        assertEquals(expected, RoutinePlan.read(importedPlan, RoutineStepKind.slots))
+        val reexported = PortableRemoteProfile.decode(profiles.exportActive(noDevices).inputStream())
+        assertEquals(importedPlan, reexported.settings[planKey])
     }
 
     @Test fun interchangeableHoldsRoundTripAndRemovePrivateShortcutValues() {
@@ -113,6 +168,22 @@ class NamedRemoteProfilesTest {
         assertFalse("casio_find_action" in PortableRemoteProfile.decode(invalid.inputStream()).settings)
     }
 
+    @Test fun routineShortcutExportKeepsClockValuesAndRedactsPhoneDestinations() {
+        val settings = mapOf(
+            "take_START_phone_control" to "SET_ALARM", "take_START_phone_shortcut_value" to "435",
+            "take_STOP_phone_control" to "OPEN_WEBSITE", "take_STOP_phone_shortcut_value" to "https://private.example/path",
+        )
+        val encoded = PortableRemoteProfile.encode("Phone shortcuts", settings)
+        assertTrue(encoded.decodeToString().contains("format=opengrip-profile-24"))
+        assertFalse(encoded.decodeToString().contains("private.example"))
+        assertEquals(settings - "take_STOP_phone_shortcut_value", PortableRemoteProfile.decode(encoded.inputStream()).settings)
+
+        val invalid = settings + ("take_START_phone_shortcut_value" to "1500")
+        val restored = PortableRemoteProfile.decode(PortableRemoteProfile.encode("Alarm", invalid).inputStream()).settings
+        assertEquals("SET_ALARM", restored["take_START_phone_control"])
+        assertFalse("take_START_phone_shortcut_value" in restored)
+    }
+
     @Test fun gripBankCameraPinsStaySeparateAndRequireReassignmentOnImport() {
         val zoom = "grip_bank_ZOOM_camera_target"
         val focus = "grip_bank_FOCUS_camera_target"
@@ -125,7 +196,7 @@ class NamedRemoteProfilesTest {
         assertTrue(profiles.createCopy("Two cameras"))
         assertEquals("02:00:00:00:00:41", profiles.settings.all[zoom])
         assertEquals("sony-wifi:DIRECT-fixture", profiles.settings.all[focus])
-        val bytes = profiles.exportActive()
+        val bytes = profiles.exportActive(noDevices)
         assertFalse(bytes.decodeToString().contains("DIRECT-fixture"))
         assertFalse(bytes.decodeToString().contains("02:00:00:00:00:41"))
         assertTrue(bytes.decodeToString().contains("format=opengrip-profile-6"))
@@ -145,7 +216,7 @@ class NamedRemoteProfilesTest {
 
         assertTrue(profiles.createCopy("Copied grip assignment"))
         assertEquals(target, profiles.settings.all[key])
-        val bytes = profiles.exportActive()
+        val bytes = profiles.exportActive(noDevices)
         assertFalse(bytes.decodeToString().contains("DIRECT-fixture"))
         assertTrue(bytes.decodeToString().contains("format=opengrip-profile-5"))
         val imported = checkNotNull(profiles.importProfile(PortableRemoteProfile.decode(bytes.inputStream())))
@@ -169,7 +240,7 @@ class NamedRemoteProfilesTest {
         }.commit()
         val named = mutableMapOf<String, SharedPreferences>()
         val profiles = NamedRemoteProfiles(preferences(), defaults) { name -> named.getOrPut(name, ::preferences) }
-        val exported = PortableRemoteProfile.decode(profiles.exportActive().inputStream())
+        val exported = PortableRemoteProfile.decode(profiles.exportActive(noDevices).inputStream())
         assertEquals(mappings, exported.settings)
         assertTrue(profiles.select(checkNotNull(profiles.importProfile(exported))))
         assertEquals(mappings, profiles.settings.all)
@@ -206,7 +277,7 @@ class NamedRemoteProfilesTest {
         assertFalse(profiles.settings.all.containsKey("media_target"))
 
         assertTrue(profiles.createTemplate("Takes", NamedRemoteProfiles.Template.STUDIO))
-        val studio = PortableRemoteProfile.decode(profiles.exportActive().inputStream()).settings
+        val studio = PortableRemoteProfile.decode(profiles.exportActive(noDevices).inputStream()).settings
         assertEquals("COMBINED", studio["remote_profile"])
         assertEquals("START", studio["take_sony_MOVIE"])
         assertEquals("STOP", studio["take_sony_C1"])
@@ -246,7 +317,7 @@ class NamedRemoteProfilesTest {
         assertTrue(profiles.createCopy("Duplicated"))
         assertEquals("Road notes", profiles.settings.all["take_${id}_name"])
         assertEquals(id, profiles.settings.all[GadgetbridgeGesture.SINGLE.preferenceKey])
-        val bytes = profiles.exportActive()
+        val bytes = profiles.exportActive(noDevices)
         assertFalse(bytes.decodeToString().contains("PRIVATE"))
         assertTrue(bytes.decodeToString().contains("format=opengrip-profile-10"))
         val imported = checkNotNull(profiles.importProfile(PortableRemoteProfile.decode(bytes.inputStream())))
@@ -308,7 +379,7 @@ class NamedRemoteProfilesTest {
 
         assertTrue(profiles.createCopy("Copied camera"))
         assertEquals(address, profiles.settings.all[key])
-        val bytes = profiles.exportActive()
+        val bytes = profiles.exportActive(noDevices)
         assertFalse(bytes.decodeToString().contains(address))
         assertTrue(bytes.decodeToString().contains("format=opengrip-profile-2"))
 
@@ -458,7 +529,7 @@ class NamedRemoteProfilesTest {
         val named = mutableMapOf<String, SharedPreferences>()
         val store = NamedRemoteProfiles(preferences(), defaults) { id -> named.getOrPut(id, ::preferences) }
         assertTrue(store.createBlank("Blank"))
-        val document = PortableRemoteProfile.decode(store.exportActive().inputStream())
+        val document = PortableRemoteProfile.decode(store.exportActive(noDevices).inputStream())
         val imported = checkNotNull(store.importProfile(document))
         assertTrue(store.select(imported))
         val settings = store.settings.all
@@ -490,8 +561,100 @@ class NamedRemoteProfilesTest {
         assertTrue(store.renameActive("Desk"))
         assertSame(settings, store.settings)
         val restarted = profiles()
-        assertEquals(NamedRemoteProfiles.Profile(id, "Desk"), restarted.active)
+        assertEquals(Profile(id, "Desk"), restarted.active)
         assertEquals(listOf("Original", "Desk"), restarted.profiles.map { it.name })
+    }
+
+    @Test fun failedSelectionRestoresTheStoredIndexAndKeepsTheActiveSettings() {
+        var failNextCommit = false
+        val registry = preferences { (!failNextCommit).also { failNextCommit = false } }
+        val defaults = preferences()
+        val named = mutableMapOf<String, SharedPreferences>()
+        fun open() = NamedRemoteProfiles(registry, defaults) { id -> named.getOrPut(id, ::preferences) }
+        val store = open()
+        val original = store.active
+        assertTrue(store.createBlank("Desk"))
+        val desk = store.active
+        assertTrue(store.renameActive("Studio"))
+        val renamed = store.active
+        assertTrue(store.select(original))
+        val before = registry.all
+
+        failNextCommit = true
+        assertFalse(store.select(renamed))
+        assertEquals(before, registry.all)
+        assertSame(defaults, store.settings)
+        assertEquals(original, open().active)
+
+        assertTrue(store.select(desk))
+        assertEquals(renamed, store.active)
+        assertEquals(renamed, open().active)
+    }
+
+    @Test fun failedProfileCreationDiscardsTheNewSettingsAndIndexEntry() {
+        for (failSettings in listOf(false, true)) {
+            val registry = preferences { failSettings }
+            val defaults = preferences()
+            defaults.edit().putString("MOVIE", "START_RECORDING").commit()
+            val named = mutableMapOf<String, SharedPreferences>()
+            val store = NamedRemoteProfiles(registry, defaults) { id -> named.getOrPut(id) { preferences { !failSettings } } }
+
+            assertFalse(store.createCopy("Studio"))
+            assertEquals(listOf(Profile("", "Default")), store.profiles)
+            assertTrue(registry.all.isEmpty())
+            assertTrue(named.values.single().all.isEmpty())
+            assertEquals("START_RECORDING", store.settings.getString("MOVIE", null))
+        }
+    }
+
+    @Test fun anOfflineLegacyAssignmentIsCopiedAsCurrentAndSurvivesPortableExport() {
+        val trigger = Trigger(DeviceId("offline-control-id"), ControlId("button"), Gesture.ACTIVATE)
+        val action = Action(DeviceId("offline-output-id"), ActionId("media.pause"))
+        val defaults = preferences()
+        val oldKey = DeviceAssignments.legacyKey(trigger)
+        val newKey = DeviceAssignments.key(trigger)
+        val encoded = DeviceAssignments.encode(listOf(action))
+        defaults.edit().putString(oldKey, encoded).commit()
+        val named = mutableMapOf<String, SharedPreferences>()
+        val store = NamedRemoteProfiles(preferences(), defaults) { id -> named.getOrPut(id, ::preferences) }
+
+        assertEquals(listOf(action), store.assignment(trigger))
+        assertTrue(store.createCopy("Offline copy"))
+        assertEquals(encoded, defaults.getString(oldKey, null))
+        assertEquals(encoded, store.settings.getString(newKey, null))
+        assertFalse(store.settings.contains(oldKey))
+        assertEquals(listOf(action), store.assignment(trigger))
+
+        val exported = store.exportActive(noDevices)
+        assertFalse(exported.decodeToString().contains("offline-"))
+        val document = PortableRemoteProfile.decode(exported.inputStream())
+        val imported = checkNotNull(store.importProfile(document))
+        assertTrue(store.select(imported))
+        assertTrue(store.assignment(trigger).isEmpty())
+        val binding = store.importedAssignments.single()
+        assertEquals(trigger.control, binding.control)
+        assertEquals(action.id, binding.actions.single().action)
+    }
+
+    @Test fun removalImpactCountsInputsAndOutputsAcrossProfilesWithoutCountingLegacyDuplicates() {
+        val defaults = preferences()
+        val named = mutableMapOf<String, SharedPreferences>()
+        val store = NamedRemoteProfiles(preferences(), defaults) { id -> named.getOrPut(id, ::preferences) }
+        val target = DeviceId("saved-device")
+        val peer = DeviceId("other-device")
+        val trigger = Trigger(target, ControlId("button_one"), Gesture.ACTIVATE)
+        val action = Action(peer, ActionId("output"))
+        store.saveAssignment(trigger, listOf(action), pending = null)
+        defaults.edit().putString(DeviceAssignments.legacyKey(trigger), DeviceAssignments.encode(listOf(action))).commit()
+
+        assertTrue(store.createBlank("Another profile"))
+        val active = store.active
+        store.saveAssignment(trigger.copy(device = peer), listOf(Action(target, ActionId("output"))), pending = null)
+
+        assertEquals(2, store.countAssignmentsUsing(target))
+        assertEquals(2, store.countAssignmentsUsing(peer))
+        assertEquals(0, store.countAssignmentsUsing(DeviceId("unrelated")))
+        assertEquals(active, store.active)
     }
 
     @Test fun defaultKeepsExistingSettingsAndNamedCopiesStayIndependentAcrossRestart() {
@@ -544,7 +707,7 @@ class NamedRemoteProfilesTest {
             .putString("take_START_camera_target", "PRIVATE_CAMERA_ADDRESS")
             .putString("casio_cnct_action", "OPEN_WEBSITE").putString("casio_cnct_value", "https://example.com/PRIVATE_TOKEN")
             .commit()
-        val file = profiles.exportActive()
+        val file = profiles.exportActive(noDevices)
         assertFalse(file.decodeToString().contains("PRIVATE"))
         assertTrue(file.decodeToString().contains("format=opengrip-profile-21"))
         val imported = checkNotNull(profiles.importProfile(PortableRemoteProfile.decode(file.inputStream())))
@@ -611,20 +774,33 @@ class NamedRemoteProfilesTest {
         }
     }
 
-    private fun preferences(): SharedPreferences {
+    private fun preferences(): SharedPreferences = preferences { true }
+
+    private fun preferences(commitSucceeds: () -> Boolean): SharedPreferences {
         val values = mutableMapOf<String, Any>()
         return proxy(SharedPreferences::class.java) { method, arguments ->
             when (method) {
                 "getAll" -> values.toMap()
                 "getString" -> values[arguments[0] as String] ?: arguments[1]
+                "contains" -> values.containsKey(arguments[0] as String)
                 "edit" -> {
-                    val pending = mutableMapOf<String, Any>()
+                    val pending = mutableMapOf<String, Any?>()
+                    var clear = false
+                    fun applyChanges() {
+                        if (clear) values.clear()
+                        for ((key, value) in pending) {
+                            if (value == null) values.remove(key) else values[key] = value
+                        }
+                    }
                     proxy(SharedPreferences.Editor::class.java) { edit, args ->
                         when (edit) {
-                            "putString", "putBoolean", "putInt" -> pending[args[0] as String] = checkNotNull(args[1])
+                            "putString", "putBoolean", "putInt" -> pending[args[0] as String] = args[1]
+                            "remove" -> pending[args[0] as String] = null
+                            "clear" -> clear = true
+                            "apply" -> applyChanges()
                             "commit" -> {
-                                values.putAll(pending)
-                                true
+                                applyChanges()
+                                commitSucceeds()
                             }
                             else -> error("Unexpected editor method $edit")
                         }

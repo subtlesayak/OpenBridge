@@ -24,13 +24,16 @@ class DeviceRegistryTest {
     fun freshInstallRegistersNothingAndBookmarksBecomeSeparateOpaqueDevices() {
         val store = Store()
         val registry = DeviceRegistry(store)
-        assertTrue(registry.reconcile(LegacyDeviceRegistrations.snapshot(null, null, emptyList())).devices.isEmpty())
+        val empty = listOfNotNull(LegacyDeviceRegistrations.grip(null), LegacyDeviceRegistrations.watch(null)) +
+            LegacyDeviceRegistrations.cameras(emptyList())
+        assertTrue(registry.reconcile(empty).devices.isEmpty())
         assertEquals(0, store.writes)
 
         val address = "02:00:00:00:00:01"
         val other = "02:00:00:00:00:02"
         val cameras = listOf(CameraBookmark(address, "Action 6"), CameraBookmark(other, "Action 6"))
-        val snapshot = LegacyDeviceRegistrations.snapshot(address, other, cameras)
+        val snapshot = listOfNotNull(LegacyDeviceRegistrations.grip(address), LegacyDeviceRegistrations.watch(other)) +
+            LegacyDeviceRegistrations.cameras(cameras)
         val devices = registry.reconcile(snapshot)
         assertEquals(4, devices.devices.map(Device::id).distinct().size)
         val grip = devices[LegacyDeviceRegistrations.gripRef(address)]!!
@@ -47,7 +50,10 @@ class DeviceRegistryTest {
 
         val restarted = DeviceRegistry(store)
         val renamed = listOf(cameras[1], cameras[0].copy(name = "Tripod camera"))
-        val restored = restarted.reconcile(LegacyDeviceRegistrations.snapshot(address.lowercase(), other, renamed))
+        val savedInputs = listOfNotNull(
+            LegacyDeviceRegistrations.grip(address.lowercase()), LegacyDeviceRegistrations.watch(other),
+        )
+        val restored = restarted.reconcile(savedInputs + LegacyDeviceRegistrations.cameras(renamed))
         assertEquals(camera.id, restored[LegacyDeviceRegistrations.djiRef(address)]?.id)
         assertEquals("Tripod camera", restored[LegacyDeviceRegistrations.djiRef(address)]?.label)
         assertEquals(grip.id, restored[LegacyDeviceRegistrations.gripRef(address)]?.id)
@@ -55,7 +61,7 @@ class DeviceRegistryTest {
     }
 
     @Test
-    fun failedWriteRetriesWithoutChangingIdentityAndExplicitRemovalDoesNotResurrectIt() {
+    fun failedWriteRetriesAndRemovingADeviceKeepsItsIdentityForExplicitReaddition() {
         val store = Store().apply { accept = false }
         val registry = DeviceRegistry(store)
         val ref = DeviceRef(AdapterId("test"), "key")
@@ -67,9 +73,23 @@ class DeviceRegistryTest {
         assertEquals(listOf(first), store.saved.values.toList())
 
         assertNull(registry.reconcile(emptyList())[ref])
-        assertTrue(store.saved.isEmpty())
-        assertTrue(DeviceRegistry(store).reconcile(emptyList()).devices.isEmpty())
-        assertNotEquals(first, registry.reconcile(listOf(candidate))[ref]?.id)
+        assertEquals(listOf(first), store.saved.values.toList())
+        val restarted = DeviceRegistry(store)
+        assertTrue(restarted.reconcile(emptyList()).devices.isEmpty())
+        assertEquals(first, restarted.reconcile(listOf(candidate))[ref]?.id)
+    }
+
+    @Test
+    fun disabledWatchRemainsListedWithTheSameControlIdentities() {
+        val address = "02:00:00:00:00:03"
+        val registry = DeviceRegistry(Store())
+        val saved = registry.reconcile(listOfNotNull(LegacyDeviceRegistrations.watch(address)))
+            .listed(DeviceRole.INPUT).single()
+        val paused = registry.reconcile(listOfNotNull(LegacyDeviceRegistrations.watch(address, enabled = false)))
+            .listed(DeviceRole.INPUT).single()
+        assertFalse(paused.enabled)
+        assertEquals(saved.id, paused.id)
+        assertEquals(DeviceAssignments.triggers(saved), DeviceAssignments.triggers(paused))
     }
 
     @Test
@@ -121,10 +141,14 @@ class DeviceRegistryTest {
         val desktop = "02:00:00:00:00:cd"
         val laptopRef = checkNotNull(MediaAssignmentRouting.computerRef(laptop))
         val desktopRef = checkNotNull(MediaAssignmentRouting.computerRef(desktop))
-        val bookmarks = mutableMapOf<String, String>()
+        val bookmarks = mutableMapOf<String, String?>()
         val identities = Store()
         val registry = DeviceRegistry(identities)
-        val computers = SavedComputers(bookmarks::toMap, bookmarks::putAll)
+        val saveChanges: (Map<String, String?>) -> Boolean = {
+            bookmarks.putAll(it)
+            true
+        }
+        val computers = SavedComputers(bookmarks::toMap, saveChanges)
         val first = checkNotNull(registry.reconcile(computers.reconcile(mapOf(laptop to "Laptop")))[laptopRef])
         val assigned = Action(first.id, ActionId("media.play_pause"))
 
@@ -134,11 +158,40 @@ class DeviceRegistryTest {
         assertEquals(setOf(laptopRef.localId, desktopRef.localId), bookmarks.keys)
 
         val restarted = DeviceRegistry(identities)
-        val restored = SavedComputers(bookmarks::toMap, bookmarks::putAll)
+        val restored = SavedComputers(bookmarks::toMap, saveChanges)
         val directory = restarted.reconcile(restored.reconcile(emptyMap()))
         assertEquals(listOf("Desktop", "Laptop"), directory.listed(DeviceRole.OUTPUT).map(Device::label))
         assertEquals(assigned.device, directory[laptopRef]?.id)
         assertEquals(2, identities.writes)
+    }
+
+    @Test
+    fun forgottenComputerStaysOutOfProfileMigrationUntilExplicitlyAdded() {
+        val laptop = "02:00:00:00:00:ab"
+        val ref = checkNotNull(MediaAssignmentRouting.computerRef(laptop))
+        val selections = mapOf(laptop to "Profile laptop")
+        val bookmarks = mutableMapOf<String, String?>()
+        val identities = Store()
+        val registry = DeviceRegistry(identities)
+        fun store() = SavedComputers(bookmarks::toMap) { changes ->
+            bookmarks.putAll(changes)
+            true
+        }
+        val computers = store()
+        val id = checkNotNull(registry.reconcile(computers.reconcile(selections))[ref]).id
+
+        assertTrue(computers.forget(ref))
+        val restarted = store()
+        assertTrue(restarted.isForgotten(ref))
+        val restartedRegistry = DeviceRegistry(identities)
+        assertNull(restartedRegistry.reconcile(restarted.reconcile(selections)).find(id))
+
+        assertTrue(restarted.remember(laptop, "New Bluetooth name"))
+        assertFalse(restarted.isForgotten(ref))
+        val restored = checkNotNull(restartedRegistry.reconcile(restarted.reconcile(selections))[ref])
+        assertEquals(id, restored.id)
+        assertEquals("New Bluetooth name", restored.label)
+        assertEquals(1, identities.writes)
     }
 
     @Test

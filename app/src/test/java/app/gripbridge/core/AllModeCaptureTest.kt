@@ -48,41 +48,6 @@ class AllModeCaptureTest {
         r.status(2,power=3);r.session.shutterByMode();assertEquals(before,r.frames.size)
         r.status(2);r.time+=3001;before=r.frames.size;r.session.shutterByMode();assertEquals(before,r.frames.size)
     }
-    @Test fun casioCaptureFollowsCameraModeAcrossAllProfiles() {
-        for (profile in RemoteProfile.entries) {
-            for ((mode, commandSet, commandId) in listOf(Triple(5, 0, 0x11), Triple(1, 0x1D, 3))) {
-                val rig = Rig()
-                rig.status(mode)
-                val coordinator = BridgeCoordinator(rig.session, {})
-                coordinator.selectProfile(profile)
-                coordinator.mediaOutput = { _, _ -> error("Casio capture reached Android media") }
-                coordinator.desktopOutput = { _, _ -> error("Casio capture reached desktop media") }
-                coordinator.combinedOutput = { error("Casio capture reached Combined actions") }
-                val before = rig.frames.size
-                coordinator.acceptCasioCapture()
-                assertEquals(before + 1, rig.frames.size)
-                assertEquals(commandSet, rig.frames.last().set)
-                assertEquals(commandId, rig.frames.last().id)
-            }
-        }
-    }
-    @Test fun casioCaptureRespectsPairingGalleryAndFreshStatus() {
-        val rig = Rig()
-        var bridgeOwnsCamera = true
-        val coordinator = BridgeCoordinator(rig.session, {}, { bridgeOwnsCamera })
-        coordinator.selectProfile(RemoteProfile.ANDROID_MEDIA)
-        rig.status(5)
-        val before = rig.frames.size
-        coordinator.beginSonyPairing()
-        coordinator.acceptCasioCapture()
-        coordinator.finishSonyPairing()
-        bridgeOwnsCamera = false
-        coordinator.acceptCasioCapture()
-        bridgeOwnsCamera = true
-        rig.time += 3001
-        coordinator.acceptCasioCapture()
-        assertEquals(before, rig.frames.size)
-    }
     @Test fun nativeModeCycleWorksFromEveryShootingModeAndDoesNotGuessCustomIds() {
         for(mode in listOf(0,1,2,5,10,0x28,0x34,0x56)) {
             val r=Rig();r.status(mode);r.session.cycleShootingMode()

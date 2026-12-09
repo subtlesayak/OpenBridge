@@ -3,6 +3,7 @@ package app.gripbridge.sony
 import app.gripbridge.core.TargetDelivery
 import app.gripbridge.core.PadAction
 import app.gripbridge.core.TakeMacroSettings
+import app.gripbridge.interop.CameraOperation
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import okhttp3.MediaType.Companion.toMediaType
@@ -14,10 +15,10 @@ import okhttp3.Response
 internal fun PadAction.withSonyPhotoMapping(target: String?): PadAction =
     if (this == PadAction.SHUTTER && target?.startsWith(SONY_CAMERA_PREFIX) == true) PadAction.TAKE_PHOTO else this
 
-internal enum class SonyCapture(val method: String, val label: String) {
-    PHOTO("actTakePicture", "Photo shutter"),
-    START("startMovieRec", "Start recording"),
-    STOP("stopMovieRec", "Stop recording"),
+internal enum class SonyCapture(val method: String, val label: String, val operation: CameraOperation) {
+    PHOTO("actTakePicture", "Photo shutter", CameraOperation.PHOTO),
+    START("startMovieRec", "Start recording", CameraOperation.START),
+    STOP("stopMovieRec", "Stop recording", CameraOperation.STOP),
 }
 
 internal fun TakeMacroSettings.sonyCapture(): SonyCapture? = when {

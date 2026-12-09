@@ -1,5 +1,7 @@
 package app.gripbridge.core
 
+import app.gripbridge.interop.HandsFreeAction
+
 internal enum class CnctGroup(val label: String) {
     PHONE("Phone"), CAMERA("Camera"), DESKTOP("Desktop"), OPENGRIP("OpenBridge")
 }
@@ -14,34 +16,30 @@ internal sealed interface CnctCommand {
     data class Macro(val take: TakeMacro) : CnctCommand
     data object SavedRoutine : CnctCommand
     data class Session(val action: SessionAction) : CnctCommand
-    enum class Shortcut(val label: String, val handsFree: Boolean = false) : CnctCommand {
-        APP("Open an app"), TIMER("Start a timer"), ALARM("Set an alarm"), WEBSITE("Open a website"), DIAL("Open dialer"),
-        VOICE_NOTE("Start or stop a voice note", true), CALL_CONTACT("Call a contact", true), SOS_TEXT("Send SOS text", true);
+    enum class Shortcut(val label: String, val phoneControl: PhoneControl? = null,
+                        val handsFreeAction: HandsFreeAction? = null) : CnctCommand {
+        APP("Open an app", PhoneControl.OPEN_APP), TIMER("Start a timer", PhoneControl.START_TIMER),
+        ALARM("Set an alarm", PhoneControl.SET_ALARM), WEBSITE("Open a website", PhoneControl.OPEN_WEBSITE),
+        DIAL("Open dialer", PhoneControl.OPEN_DIALER),
+        VOICE_NOTE(HandsFreeAction.VOICE_NOTE.capability.label, handsFreeAction = HandsFreeAction.VOICE_NOTE),
+        CALL_CONTACT(HandsFreeAction.CALL_CONTACT.capability.label, handsFreeAction = HandsFreeAction.CALL_CONTACT),
+        SOS_TEXT(HandsFreeAction.SOS_TEXT.capability.label, handsFreeAction = HandsFreeAction.SOS_TEXT);
 
+        val handsFree get() = handsFreeAction != null
         val privateNumber get() = this in setOf(DIAL, CALL_CONTACT, SOS_TEXT)
         val requiresLocalDestination get() = privateNumber || this == WEBSITE
 
-        fun normalize(value: String): String? = when (this) {
-            APP -> value.trim().takeIf { it.matches(Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+")) }
-            DIAL -> value.trim().replace(Regex("[ ().-]"), "")
-                .takeIf { it.matches(Regex("[+]?[0-9]{3,15}")) }
-            VOICE_NOTE -> ""
-            CALL_CONTACT, SOS_TEXT -> DIAL.normalize(value)?.takeIf { it.count(Char::isDigit) >= 7 }
-            TIMER -> value.trim().toIntOrNull()?.takeIf { it in 1..86_400 }?.toString()
-            ALARM -> value.trim().toIntOrNull()?.takeIf { it in 0..1439 }?.toString()
-            WEBSITE -> {
-                val input = value.trim()
-                val url = if ("://" in input) input else "https://$input"
-                val uri = runCatching { java.net.URI(url) }.getOrNull()
-                url.takeIf { it.length <= 512 && uri?.scheme in setOf("https", "http") &&
-                    !uri?.host.isNullOrBlank() && uri?.userInfo == null }
-            }
+        fun normalize(value: String): String? {
+            phoneControl?.shortcut?.let { return it.normalize(value) }
+            return handsFreeAction?.normalize(value)
         }
     }
     data class Camera(val action: MappingAction) : CnctCommand
     data class PhoneMedia(val action: MediaMappingAction) : CnctCommand
     data class DesktopMedia(val action: MediaMappingAction) : CnctCommand
-    enum class Volume : CnctCommand { UP, DOWN, MUTE_TOGGLE }
+    enum class Volume(val phoneControl: PhoneControl) : CnctCommand {
+        UP(PhoneControl.VOLUME_UP), DOWN(PhoneControl.VOLUME_DOWN), MUTE_TOGGLE(PhoneControl.VOLUME_MUTE)
+    }
 }
 
 internal val CnctCommand.cameraMapping: MappingAction?

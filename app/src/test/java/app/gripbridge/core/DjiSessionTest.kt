@@ -1,8 +1,23 @@
 package app.gripbridge.core
 
+import app.gripbridge.interop.RoutineStepPolicy
+import app.gripbridge.interop.RoutineRunner
+import app.gripbridge.interop.toActionReceipt
+import app.gripbridge.interop.Action
+import app.gripbridge.interop.ActionRequest
+import app.gripbridge.interop.Assignment
+import app.gripbridge.interop.AssignmentEngine
+import app.gripbridge.interop.Device
+import app.gripbridge.interop.DeviceAdapter
+import app.gripbridge.interop.DeviceAdapters
+import app.gripbridge.interop.DeviceDirectory
 import app.gripbridge.interop.DeviceId
+import app.gripbridge.interop.DeviceRef
+import app.gripbridge.interop.DeviceRegistration
+import app.gripbridge.interop.LegacyDeviceRegistrations
 import app.gripbridge.interop.DjiAssignmentRouting
-import app.gripbridge.interop.LegacyInputEvents
+import app.gripbridge.interop.InputEvent
+import app.gripbridge.interop.ControlId
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -49,13 +64,19 @@ class DjiSessionTest {
         val receipts = mutableListOf<TargetDelivery>()
         val previews = mutableListOf<String>()
         val base = rig.frames.size
+        val ref = DeviceRef(LegacyDeviceRegistrations.djiAdapter, "camera-fixture")
+        val camera = Device(DeviceId("action-6-fixture"), ref.adapter, "Camera fixture", DjiAssignmentRouting.capabilities)
+        val directory = DeviceDirectory(mapOf(ref to camera))
+        val adapters = DeviceAdapters(listOf(DeviceAdapter<Unit, TargetDelivery>(ref.adapter, {
+            listOf(DeviceRegistration(ref, camera.label, camera.capabilities))
+        }) { _, _, action, _, _, _, finish ->
+            bridge.dispatchCameraAction(checkNotNull(DjiAssignmentRouting.mapping(action)), "Assigned control", finish)
+        }))
         bridge.sonyCameraOutput = { key, mapping, modeAware ->
-            DjiAssignmentRouting.dispatch(
-                LegacyInputEvents.gripInput(DeviceId("grip-fixture"), key, rig.time * 1_000_000),
-                mapping, modeAware, DeviceId("action-6-fixture"),
-                send = { action, _, _, result -> bridge.dispatchCameraAction(action, key.name, result) },
-                onReceipt = receipts::add,
-            )
+            val input = InputEvent.activation(DeviceId("grip-fixture"), ControlId(key.name), rig.time * 1_000_000)
+            val action = Action(camera.id, checkNotNull(DjiAssignmentRouting.actionId(mapping, modeAware)))
+            val engine = AssignmentEngine<TargetDelivery> { id -> adapters.endpoint(directory, id, Unit) { ActionRequest(Long.MAX_VALUE) } }
+            engine.route(input, listOf(Assignment(input.trigger, listOf(action)))) { _, result -> receipts += result }
         }
 
         fun movie(preview: Boolean = false) {
@@ -176,21 +197,21 @@ class DjiSessionTest {
             val rig = Rig()
             rig.auth()
             rig.status()
-            val runner = TakeMacroRunner({ rig.time }) {}
+            val runner = RoutineRunner({ rig.time }) {}
             val recording = rig.s.prepareRoutineRecording(true)
             var mediaRequests = 0
-            val camera = TakeMacroRunner.Step("Camera", MacroStepPolicy(6, continueOnFailure)) { _, finish ->
-                recording(finish)
+            val camera = RoutineRunner.Step("Camera", RoutineStepPolicy(6, continueOnFailure)) { _, finish ->
+                recording { finish(it.toActionReceipt()) }
             }
-            val media = TakeMacroRunner.Step("Android media", MacroStepPolicy(1)) { _, finish ->
+            val media = RoutineRunner.Step("Android media", RoutineStepPolicy(1)) { _, finish ->
                 mediaRequests++
-                finish(TargetDelivery.sent("Play requested"))
+                finish(TargetDelivery.sent("Play requested").toActionReceipt())
             }
             assertTrue(runner.start("Test take", listOf(camera, media)))
             val interrupted = rig.frames.last().sequence
-            runner.cameraConnectionChanged()
+            runner.connectionChanged(RoutineCameraLink.PRIMARY.connection)
             rig.s.disconnect()
-            runner.cameraConnectionChanged()
+            runner.connectionChanged(RoutineCameraLink.PRIMARY.connection)
             rig.auth()
             rig.status()
             val afterReconnect = rig.frames.size
@@ -308,17 +329,17 @@ class DjiSessionTest {
             val r = Rig()
             r.auth()
             r.status(recording = !starting)
-            val runner = TakeMacroRunner({ r.time }) {}
+            val runner = RoutineRunner({ r.time }) {}
             val target = if (starting) Recording.RECORDING else Recording.IDLE
             var wakeSignals = 0
-            r.onChanged = { if (runner.observeRecording(r.s.recording)) wakeSignals++ }
+            r.onChanged = { if (runner.observeRecording(RoutineCameraLink.PRIMARY) { r.s.recording }) wakeSignals++ }
             var runs = 0
-            val steps = listOf(TakeMacroRunner.Step("Output", MacroStepPolicy(1)) { _, finish ->
+            val steps = listOf(RoutineRunner.Step("Output", RoutineStepPolicy(1)) { _, finish ->
                 runs++
-                finish(TargetDelivery.sent("Sent"))
+                finish(TargetDelivery.sent("Sent").toActionReceipt())
             })
             assertTrue(runner.start("Follow camera", steps,
-                TakeMacroRunner.Trigger(10_000, "Wait", RecordingRoutineStart(target, r.s.recording)) { null }))
+                RoutineRunner.Trigger(10_000, "Wait", RecordingRoutineStart(RoutineCameraLink.PRIMARY, target, r.s.recording)) { null }))
             r.s.record(starting)
             r.ack()
             runner.tick()
@@ -384,6 +405,35 @@ class DjiSessionTest {
         assertEquals(0x11, shutter.id)
         assertEquals(3, results.size)
         r.s.receive(DjiProtocol.Frame(0x20, shutter.sequence, 0, 0x11, byteArrayOf(0)))
+        assertEquals(TargetDelivery.State.ACKNOWLEDGED, results.last().state)
+    }
+
+    @Test fun routineModeRequiresTheOriginalAwakeSessionAndStatusReadback() {
+        val r = Rig()
+        r.auth()
+        r.status()
+        val beforeReconnect = r.s.prepareRoutineMode(photo = true)
+        r.s.disconnect()
+        r.auth()
+        r.status()
+        val beforeSleep = r.s.prepareRoutineMode(photo = true)
+        r.status(power = 3)
+        r.status()
+        val results = mutableListOf<TargetDelivery>()
+        val count = r.frames.size
+
+        beforeReconnect { results += it }
+        beforeSleep { results += it }
+        assertEquals(count, r.frames.size)
+        assertEquals(List(2) { TargetDelivery.State.FAILED }, results.map { it.state })
+
+        r.s.prepareRoutineMode(photo = true).invoke { results += it }
+        val mode = r.frames.last()
+        assertEquals(count + 1, r.frames.size)
+        assertEquals(4, mode.id)
+        r.s.receive(DjiProtocol.Frame(0x20, mode.sequence, 0x1D, 4, byteArrayOf(0)))
+        assertEquals(2, results.size)
+        r.status(mode = 5)
         assertEquals(TargetDelivery.State.ACKNOWLEDGED, results.last().state)
     }
 

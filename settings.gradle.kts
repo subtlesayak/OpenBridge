@@ -20,7 +20,7 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "GripBridge"
-include(":app")
+include(":app", ":bridge-core")
 
 val cameraModulesDir = providers.gradleProperty("cameraModulesDir").orNull?.let { file(it) } ?: settingsDir
 listOf("camera-core", "camera-dji-ble").forEach { module ->

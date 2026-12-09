@@ -37,13 +37,15 @@ internal object LegacyDeviceRegistrations {
         inputDelivery = InputDelivery.BRIDGE_RUNNING,
     )
 
-    fun snapshot(gripAddress: String?, watchAddress: String?, cameras: List<CameraBookmark>): List<DeviceRegistration> =
-        buildList {
-            gripRef(gripAddress)?.let { add(DeviceRegistration(it, "Sony grip", gripCapabilities)) }
-            watchRef(watchAddress)?.let { add(DeviceRegistration(it, "Casio watch", watchCapabilities)) }
-            for (camera in cameras) {
-                djiRef(camera.address)?.let { add(DeviceRegistration(it, camera.name, DjiAssignmentRouting.capabilities)) }
-            }
+    fun grip(address: String?): DeviceRegistration? =
+        gripRef(address)?.let { DeviceRegistration(it, "Sony grip", gripCapabilities) }
+
+    fun watch(address: String?, enabled: Boolean = true, label: String? = null): DeviceRegistration? =
+        watchRef(address)?.let { DeviceRegistration(it, label ?: "Casio watch", watchCapabilities, enabled = enabled) }
+
+    fun cameras(bookmarks: List<CameraBookmark>): List<DeviceRegistration> =
+        bookmarks.mapNotNull { camera ->
+            djiRef(camera.address)?.let { DeviceRegistration(it, camera.name, DjiAssignmentRouting.capabilities) }
         }
 }
 
